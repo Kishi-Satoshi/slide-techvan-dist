@@ -29,7 +29,7 @@ NOT_BODY_TYPES = LABEL_OK_TYPES
 ENUM_KEYS = {
     "summary": ["points"], "kpi": ["items"], "bullets": ["items"], "cards": ["items"],
     "tree": ["branches"], "process": ["steps"], "risks": ["items"], "next-actions": ["items"],
-    "chart": ["points"], "compare": ["left.points", "right.points"], "figure": ["points"],
+    "chart": ["points"], "compare": ["left.points", "right.points"], "figure": ["points"], "venn": ["sets"], "pyramid": ["layers"],
 }
 # 担当（owner）と期限（due）を必ず書く型
 OWNER_DUE_TYPES = {"next-actions", "status"}

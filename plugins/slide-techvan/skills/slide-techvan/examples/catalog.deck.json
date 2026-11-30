@@ -180,6 +180,37 @@
    "note": "件数は4月〜9月の合計。"
   },
   {
+   "type": "pyramid",
+   "variant": "funnel",
+   "title": "問い合わせの **6割** は、初回の回答で解決",
+   "layers": [
+    {
+     "label": "問い合わせ",
+     "note": "3,240 件",
+     "value": 3240,
+     "side": "100%"
+    },
+    {
+     "label": "一次切り分け",
+     "note": "2,600 件",
+     "value": 2600,
+     "side": "80%"
+    },
+    {
+     "label": "初回で回答",
+     "note": "1,950 件",
+     "value": 1950,
+     "side": "60%"
+    },
+    {
+     "label": "解決",
+     "note": "1,900 件",
+     "value": 1900,
+     "side": "59%"
+    }
+   ]
+  },
+  {
    "type": "bullets",
    "title": "夜間の待ち時間が長い原因は、人手と手順の両方",
    "items": [
@@ -330,6 +361,41 @@
    "highlight": 0
   },
   {
+   "type": "venn",
+   "title": "最初に着手するのは、3 つの条件がそろう施策",
+   "sets": [
+    {
+     "label": "効果が大きい",
+     "note": "10 分以上縮む"
+    },
+    {
+     "label": "費用が小さい",
+     "note": "100 万円以下"
+    },
+    {
+     "label": "すぐできる",
+     "note": "3 か月以内"
+    }
+   ],
+   "center": "手順の一本化",
+   "overlaps": [
+    {
+     "sets": [
+      0,
+      1
+     ],
+     "label": "増員"
+    },
+    {
+     "sets": [
+      1,
+      2
+     ],
+     "label": "FAQ"
+    }
+   ]
+  },
+  {
    "type": "section",
    "number": "03",
    "en": "Plan",
@@ -426,6 +492,71 @@
      "body": "効果を確認し、日中の受付にも広げる"
     }
    ]
+  },
+  {
+   "type": "swimlane",
+   "title": "夜間の問い合わせは、当番から担当へ 1 回で渡す",
+   "lanes": [
+    "利用者",
+    "夜間当番",
+    "担当チーム"
+   ],
+   "steps": [
+    {
+     "id": "a",
+     "lane": 0,
+     "label": "問い合わせる",
+     "note": "チャットか電話"
+    },
+    {
+     "id": "b",
+     "lane": 1,
+     "label": "症状で切り分け",
+     "note": "共通の手順書"
+    },
+    {
+     "id": "c",
+     "lane": 1,
+     "label": "その場で回答",
+     "note": "よくある質問"
+    },
+    {
+     "id": "d",
+     "lane": 2,
+     "label": "翌朝に対応",
+     "note": "記録を引き継ぐ"
+    },
+    {
+     "id": "e",
+     "lane": 0,
+     "label": "回答を受け取る"
+    }
+   ],
+   "flows": [
+    {
+     "from": "a",
+     "to": "b"
+    },
+    {
+     "from": "b",
+     "to": "c"
+    },
+    {
+     "from": "b",
+     "to": "d",
+     "label": "引き継ぎ",
+     "kind": "focal"
+    },
+    {
+     "from": "c",
+     "to": "e"
+    },
+    {
+     "from": "d",
+     "to": "e"
+    }
+   ],
+   "highlight": "b"
   },
   {
    "type": "bullets",
@@ -559,6 +690,40 @@
     "運用費（年間 120万円）は別途"
    ],
    "confidential": "strict"
+  },
+  {
+   "type": "waterfall",
+   "title": "運用費は、夜間の増員を入れても年 **4万円** の減",
+   "unit": "万円",
+   "items": [
+    {
+     "label": "今年度",
+     "value": 240,
+     "kind": "total"
+    },
+    {
+     "label": "夜間当番の増員",
+     "value": 64
+    },
+    {
+     "label": "手順書の一本化",
+     "value": -38
+    },
+    {
+     "label": "チャットの導入",
+     "value": 22
+    },
+    {
+     "label": "残業の削減",
+     "value": -52
+    },
+    {
+     "label": "来年度",
+     "kind": "total",
+     "value": 236
+    }
+   ],
+   "highlight": 4
   },
   {
    "type": "risks",

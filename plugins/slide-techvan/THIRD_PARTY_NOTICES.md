@@ -7,7 +7,7 @@
 carnot-tech/jinba-consulting-pptx-skill の基準を参考にしました。
 また、`skills/slide-techvan/references/text-polish.md`（設定で選ぶ文面の推敲の基準）は、coji/natural-japanese・nanaism/yomiyasu・
 k16shikano の japanese-tech-writing の基準を参考に、スライド資料に関係するものを選んで日本語で書き直したものです。
-carnot-tech/jinba-consulting-pptx-skill・coji/natural-japanese・nanaism/yomiyasu は MIT ライセンス、japanese-tech-writing は Unlicense で公開されています。
+carnot-tech/jinba-consulting-pptx-skill・coji/natural-japanese・nanaism/yomiyasu・cathrynlavery/diagram-design は MIT ライセンス、japanese-tech-writing は Unlicense で公開されています。
 ライセンス文を以下に示します。
 
 ---
@@ -140,6 +140,39 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <https://unlicense.org/>
+```
+
+---
+
+## cathrynlavery/diagram-design
+
+URL: https://github.com/cathrynlavery/diagram-design （取得した日: 2026-11-30、コミット 8beb652）
+
+参考にしたもの: `skills/diagram-design/SKILL.md`、`skills/diagram-design/references/type-venn.md`・`type-pyramid.md`・`type-waterfall.md`・`type-swimlane.md`
+（`skills/slide-techvan/references/diagram-rules.md` の図の作り方の決まりと、`scripts/types_diagram.py` の 4 つの図の型の配置の考え方。コードと図の素材は使っていない）
+
+```
+MIT License
+
+Copyright (c) 2025 Cathryn Lavery
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ---

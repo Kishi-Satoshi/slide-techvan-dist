@@ -26,17 +26,18 @@ description: テクバンのデザイン（紺と白のコーポレートデザ�
 ## 2. 構成案を出して合意する
 
 - 資料の種類ごとの標準の流れ: `${CLAUDE_SKILL_DIR}/references/storylines.md`
-- 使える型（25種）と deck.json の書き方: `${CLAUDE_SKILL_DIR}/references/slide-types.md`
+- 使える型（29種）と deck.json の書き方: `${CLAUDE_SKILL_DIR}/references/slide-types.md`
   （末尾に、カード・箇条書きで使えるアイコンと、章扉・figure の挿絵の一覧がある。デジタル庁の素材。使うのは内容に合うときだけ）
 - 画像の入れ方（目安・素材の優先順・公的機関の素材と出典）: `${CLAUDE_SKILL_DIR}/references/storylines.md` の「画像の入れ方」。
   文字と表だけのページが続かないよう、構成案の時点で画像を置くページを決める（本文の 4〜5 枚に 1 枚が目安）。
 - 書き方のルール: `${CLAUDE_SKILL_DIR}/references/writing-rules.md`（見出しは結論を言い切る文、1スライド1メッセージ、文字数の目安）
+- 図の作り方の決まり: `${CLAUDE_SKILL_DIR}/references/diagram-rules.md`（図にするかの判断、箱は 9 個まで、強調は 1 か所、直角の線。図の型を使うときに読む）
 - 文面の推敲の基準: `${CLAUDE_SKILL_DIR}/references/text-polish.md`。作業フォルダの `.claude/text-polish.setting` に書かれた
   推敲（natural-japanese・yomiyasu・japanese-tech-writing。1 行に 1 つ）の節を使う。依頼の中で名前を言われたら（「推敲は yomiyasu も」など）それを使う。
   どちらも無ければ natural-japanese だけ。
   deck.json を書く前に、選んだ節に目を通す（見出しは writing-rules.md §2 が優先）。
 
-- 25 種の型をすべて使った deck.json の見本: `${CLAUDE_SKILL_DIR}/examples/catalog.deck.json`
+- 29 種の型をすべて使った deck.json の見本: `${CLAUDE_SKILL_DIR}/examples/catalog.deck.json`
   （同じフォルダに、これで作った PowerPoint と一覧画像がある）
 
 構成案は「ページ番号・型・結論の見出し・機密・画像」の一覧で示し、修正を受けてから次へ進む。
