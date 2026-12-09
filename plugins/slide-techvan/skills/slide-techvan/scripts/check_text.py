@@ -33,6 +33,8 @@ ENUM_KEYS = {
 }
 # 担当（owner）と期限（due）を必ず書く型
 OWNER_DUE_TYPES = {"next-actions", "status"}
+# 担当・期限で、空として数える書き方（記号だけ・TBD）。「未定」は利用者が「決まっていない」と答えたときの値なので数えない
+NO_VALUE = re.compile(r"[—―\-－\s]*|TBD", re.IGNORECASE)
 HEAD_KEYS = {"title", "lead", "subtitle"}
 TABLE_KEYS = {"rows", "header"}
 SKIP_KEYS = {"type", "confidential", "en", "number", "variant", "chart", "unit", "start", "end",
@@ -133,6 +135,8 @@ def check(deck, lexicon=None):
         if not isinstance(s, dict):
             continue
         t = s.get("type", "")
+        # 型名は build_pptx.py と同じ形にそろえる（単体で動かしたときも Next_Actions などを見る）
+        t = t.strip().lower().replace("_", "-") if isinstance(t, str) else ""
         where = f"{i}枚目（{t}）: "
         found = set()
         for kind, text in strings(s):
@@ -154,13 +158,17 @@ def check(deck, lexicon=None):
             if is_label(title):
                 notes.append(f"{where}見出し「{plain(title)}」がラベルのままです。結論を言い切る文にしてください")
         if t in OWNER_DUE_TYPES and isinstance(s.get("items"), list):
-            rows = [it for it in s["items"] if isinstance(it, dict)]
-            no_owner = sum(1 for it in rows if not plain(str(it.get("owner", "") or "")))
-            no_due = sum(1 for it in rows if not plain(str(it.get("due", "") or "")))
+            # 文字列だけの項目も 1 行として数える（担当・期限の欄が無いまま描かれるため）
+            rows = [it if isinstance(it, dict) else {} for it in s["items"]
+                    if isinstance(it, dict) or (isinstance(it, str) and it.strip())]
+            no_owner = sum(1 for it in rows if NO_VALUE.fullmatch(plain(str(it.get("owner", "") or ""))))
+            no_due = sum(1 for it in rows if NO_VALUE.fullmatch(plain(str(it.get("due", "") or ""))))
+            ask = ("（「—」や TBD だけの行も数えます）。利用者に選択式で確かめてから書いてください（SKILL.md「推測の確認」）。"
+                   "「決まっていない」と答えられたときだけ「未定」と書きます")
             if no_owner:
-                notes.append(f"{where}担当が空の行が {no_owner} 行あります。誰がやるかを書いてください（決まっていなければ「未定」）")
+                notes.append(f"{where}担当が空の行が {no_owner} 行あります{ask}")
             if no_due:
-                notes.append(f"{where}期限が空の行が {no_due} 行あります。いつまでにを書いてください（決まっていなければ「未定」）")
+                notes.append(f"{where}期限が空の行が {no_due} 行あります{ask}")
         for key in ENUM_KEYS.get(t, []):
             v = get_path(s, key)
             if isinstance(v, list) and len(v) >= 2:

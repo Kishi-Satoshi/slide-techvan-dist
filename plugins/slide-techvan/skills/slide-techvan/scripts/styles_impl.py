@@ -138,10 +138,17 @@ class BaseStyle:
         """文字サイズの段階（テーマの metrics.sizes）。なければ default。"""
         return self.m.get("sizes", {}).get(key, default)
 
+    def emph_for(self, color):
+        """その文字色のときの強調（**…**）の色。白い文字（紺・赤などの地の上）は、強調も白のまま太字だけで示す
+        （強調色の青は、紺の地の上では読みにくいため）。"""
+        if K.as_text(color).lstrip("#").upper() == "FFFFFF":
+            return "FFFFFF"
+        return self.c.get("emph")
+
     def text(self, slide, x, y, w, h, text, size, color=None, **kw):
         kw.setdefault("font", self.font("ja"))
         kw.setdefault("latin", self.font("latin"))
-        kw.setdefault("emph_color", self.c.get("emph"))
+        kw.setdefault("emph_color", self.emph_for(color))
         return K.add_text(slide.shapes, x, y, w, h, text, size, color or self.c["text"], **kw)
 
     def content_area(self, top):
@@ -151,10 +158,11 @@ class BaseStyle:
     def reserve_bottom(self, slide, area, sd):
         """callout（まとめの一文）と note（注記）の場所を下から確保して描く。"""
         gap = 0.16
-        if sd.get("note"):
-            K.max_chars_warn(sd["note"], 60, "注記")
+        note = self.note_text(sd["note"]).strip() if sd.get("note") else ""
+        if note:   # 空の文字だけのリストは注記なし（「※ 」だけを描かない）
+            K.max_chars_warn(note, 60, "注記")
             h = 0.34
-            self.note(slide, Area(area.x, area.bottom - h, area.w, h), sd["note"])
+            self.note(slide, Area(area.x, area.bottom - h, area.w, h), note)
             area = Area(area.x, area.y, area.w, area.h - h - 0.06)
         if sd.get("callout"):
             K.max_chars_warn(sd["callout"], 40, "まとめの一文（callout）")
@@ -163,9 +171,16 @@ class BaseStyle:
             area = Area(area.x, area.y, area.w, area.h - h - gap)
         return area
 
+    @staticmethod
+    def note_text(v):
+        """注記の文字にそろえる（リストで書かれた注記は「／」でつないで 1 行に、数などは文字列にする）。"""
+        if isinstance(v, (list, tuple)):
+            return "　／　".join(t for t in (K.as_text(x).strip() for x in v) if t)
+        return K.as_text(v)
+
     def note(self, slide, a, text):
-        self.text(slide, a.x, a.y, a.w, a.h, "※ " + text, 9, self.c["text_muted"], anchor="m",
-                  fit_min=8, label="注記")
+        self.text(slide, a.x, a.y, a.w, a.h, "※ " + self.note_text(text), 9, self.c["text_muted"],
+                  anchor="m", fit_min=8, label="注記")
 
     # ------------------------------------------------------------ 共通の部品（各デザインで上書き）
     #
@@ -471,7 +486,7 @@ class TechvanStyle(BaseStyle):
         c = self.c
         m = self.m
         x = m["margin_x"]
-        en = sd.get("eyebrow") or self.current_section.get("en", "")
+        en = K.as_text(sd.get("eyebrow") or self.current_section.get("en", ""))
         ja = sd.get("eyebrow_ja") or sd.get("label") or self.current_section.get("ja", "")
         parts = []
         if en:
@@ -495,14 +510,19 @@ class TechvanStyle(BaseStyle):
         size = m["title_size"]
         anchor = "m"
         if parts:
-            # 英字ラベルは旗の上端の高さに置き、見出しはその下に下げる（1 行か 2 行かで高さを変える）
+            # 英字ラベルは旗の上端の高さに置き、見出しはその下に下げる
             self.text(s, lx, 0.30, right - lx, 0.24, "  ".join(parts), 10.5, c["primary"],
                       bold=True, latin=self.font("eyebrow_latin"), spacing=3, anchor="m", tidy=False)
-            lines = 2 if K.count_lines(K.plain(title), tw - 2 * lins, size, True) > 1 else 1
             ty = 0.52
-            th = 0.1 + lines * size * K.LINE_HEIGHT / 72
             anchor = "t"
-            K.place(ph, tx, ty, tw, th)
+        elif level:
+            # ラベルが無いと見出しはマークと同じ高さに来るので、見出しの幅をマークの手前までにする
+            # （スライド上の枠だけを狭める。レイアウトは変えない）
+            tw = right - tx
+        # 見出しの枠は 1 行か 2 行かで高さを変える（ラベルが無いページも 2 行に伸ばす）
+        lines = 2 if K.count_lines(K.plain(title), tw - 2 * lins, size, True) > 1 else 1
+        th = 0.1 + lines * size * K.LINE_HEIGHT / 72
+        K.place(ph, tx, ty, tw, th)
         K.fill_placeholder(ph, title, size, c["heading"], bold=True,
                            anchor=anchor, font=self.font("ja"), latin=self.font("latin"),
                            emph_color=c["emph"], fit_min=16, label="見出し", w=tw, h=th, bands=True)
@@ -525,14 +545,15 @@ class TechvanStyle(BaseStyle):
 
     def callout(self, slide, a, text):
         box = K.add_box(slide.shapes, a.x, a.y, a.w, a.h, fill=self.c["primary"],
-                        line=self.c["primary"], line_w=1.0, geom="round", radius=0.06)
+                        line=self.c["primary"], line_w=1.0, geom="round", radius=0.06,
+                        name="まとめの一文")
         self.text(slide, 0, 0, 0, 0, text, 13, "FFFFFF", bold=True, align="c", anchor="m",
                   shape=box, margin=0.1, fit_min=10.5, label="まとめの一文",
                   emph_color="FFFFFF")
 
     def note(self, slide, a, text):
         """注記は飾りのない小さな文字（淡い箱はまとめの一文用にとっておく）。"""
-        self.text(slide, a.x, a.y, a.w, a.h, "※ " + text, self.size("note", 9.5),
+        self.text(slide, a.x, a.y, a.w, a.h, "※ " + self.note_text(text), self.size("note", 9.5),
                   self.c["text_muted"], anchor="m", fit_min=8, label="注記")
 
     # ------------------------------------------------------------ 部品
@@ -547,6 +568,9 @@ class TechvanStyle(BaseStyle):
 
     def bullet_marker(self, slide, x, y, size, idx, item):
         return self.badge(slide, x, y, size, item.get("mark", idx + 1))
+
+    # カードの左右の内側の余白。カードの高さの見積もり（renderers.card_needed_height）も同じ値を使う
+    CARD_PAD = 0.24
 
     def card_header_h(self, item, w, large=False):
         return 0.34 + self.MARKER["xl"][0] if large else 0.8
@@ -564,7 +588,7 @@ class TechvanStyle(BaseStyle):
         """カード 1 枚。large=True はアイコンを大きく置く（icon_size: "large"）。"""
         c = self.c
         self.plain_card(slide, a, highlight=highlight)
-        pad = 0.24
+        pad = self.CARD_PAD
         y = a.y + 0.2
         d = self.marker(slide, a.x + pad, y, item.get("mark", idx + 1), "xl" if large else "m",
                         icon=item.get("icon"))

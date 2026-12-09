@@ -489,6 +489,11 @@ def chart(style, sd):
     for sr in series:
         vals = _as_list(sr.get("values"))
         name = K.plain(K.as_text(sr.get("name", "")))
+        extra = [K.as_text(k) for k in sr if k not in ("name", "values")]
+        if extra:
+            # 第 2 軸（axis）や系列ごとの種類（type）などは描き分けられない。黙って無視しない
+            K.WARN.add(f"系列「{name}」の {'・'.join(extra)} は使われません"
+                       "（series に書けるのは name と values だけです）")
         if len(vals) != len(cats):
             K.WARN.add(f"系列「{name}」の値が {len(vals)} 個です（categories は {len(cats)} 個）")
             vals = (vals + [None] * len(cats))[:len(cats)]
@@ -500,6 +505,14 @@ def chart(style, sd):
             nums.append(n)
         raw_all += vals
         data.append((name, nums))
+    if kind == "pie":
+        # 円グラフは割合を表すので、負の値と合計 0 は描けない（負の値は正の値として描かれてしまう）
+        neg = [x for x, v in zip(cats, data[0][1]) if v is not None and v < 0]
+        if neg:
+            K.WARN.add(f"円グラフに負の値があります（{'・'.join(neg)}）。割合を表せないので、"
+                       "0 以上の数にするか、縦棒（column）にしてください")
+        elif not sum(v for v in data[0][1] if v is not None):
+            K.WARN.add("円グラフの値の合計が 0 です（扇形を描けません）。values を確かめてください")
     hl = sd.get("highlight")
     # 系列が1つなら、強調は項目（棒・点）の番号として扱う
     by_cat = kind == "pie" or len(series) == 1
@@ -686,6 +699,14 @@ def chart(style, sd):
         va.major_unit = step
         va.tick_labels.number_format = _step_fmt(step)
         va.tick_labels.number_format_is_linked = False
+        if kind != "stacked" and len(data) > 1:
+            # 単位の違う系列（売上と利益率など）を 1 つの軸に並べると、小さいほうは 0 の線に張り付いて読めない。
+            # 値が軸の幅の 2% に届かない系列を知らせる（すべて 0 の系列は、単位の違いではないので数えない）
+            for name, ns in data:
+                m = max([abs(v) for v in ns if v is not None] or [0.0])
+                if 0 < m < (vmax - vmin) * 0.02:
+                    K.WARN.add(f"系列「{name}」は、ほかの系列に比べて値が小さく、ほとんど見えません。"
+                               "単位が違うなら 2 枚に分けるか、kpi・table にしてください")
     _chart_points(style, s, a, box, gap, pw, points, sd)
 
 

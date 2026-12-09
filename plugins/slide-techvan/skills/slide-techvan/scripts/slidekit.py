@@ -9,6 +9,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 from lxml import etree
 from pptx.dml.color import RGBColor
@@ -64,6 +65,16 @@ def as_text(v):
     if v is None:
         return ""
     return v if isinstance(v, str) else str(v)
+
+
+# XML に書けない制御文字（既存の資料から取り出した文字に混じる。python-pptx は改行を縦タブ \x0b で返す）。
+# そのまま書くと「_x000B_」と表示されたり、代替テキストやグラフで止まったりする
+_CTRL = re.compile(r"[\x00-\x08\x0c\x0e-\x1f]")
+
+
+def clean_text(text):
+    """制御文字を整える。縦タブ（\x0b）と復帰（\r）は改行にし、そのほかの制御文字は取り除く。"""
+    return _CTRL.sub("", text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n"))
 
 
 # ---------------------------------------------------------------- 設定の読み込み
@@ -175,21 +186,24 @@ EMPH_RE = re.compile(r"\*\*(.+?)\*\*")
 
 
 def split_emphasis(text):
-    """'**強調**' を [(文字, 強調か)] に分ける。"""
+    """'**強調**' を [(文字, 強調か)] に分ける。閉じていない「**」（対にならずに残った記号）は取り除く
+    （警告は write_runs が出す）。"""
     parts = []
     pos = 0
     for m in EMPH_RE.finditer(text):
         if m.start() > pos:
-            parts.append((text[pos:m.start()], False))
+            parts.append((text[pos:m.start()].replace("**", ""), False))
         parts.append((m.group(1), True))
         pos = m.end()
     if pos < len(text):
-        parts.append((text[pos:], False))
+        parts.append((text[pos:].replace("**", ""), False))
     return parts or [("", False)]
 
 
 _CJK = r"\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef"
-_SP1 = re.compile(rf"(?<=[{_CJK}]) (?=[0-9A-Za-z%＋+\-−])")
+# 記号（+ - など）の前の空白は、符号つきの数字（「前年比 +12%」）のときだけ取る。
+# 「東京 - 大阪」のような区切りの記号は、前後の空白をそのまま残す
+_SP1 = re.compile(rf"(?<=[{_CJK}]) (?=[0-9A-Za-z%]|[＋+\-−][0-9])")
 _SP2 = re.compile(rf"(?<=[0-9A-Za-z%]) (?=[{_CJK}])")
 
 
@@ -260,6 +274,10 @@ def write_runs(p, text, size, color, bold=False, emph_color=None, emph_bold=True
     text = as_text(text)
     if tidy:
         text = tidy_ja(text)
+    if "**" in EMPH_RE.sub("", text):
+        head = text.replace("**", "")
+        WARN.add(f"強調の ** が閉じていません（{head[:16]}{'…' if len(head) > 16 else ''}）。"
+                 "強調する語の前後を ** ではさんでください（残った ** は取り除いて表示します）")
     for chunk, emph in split_emphasis(text):
         if not chunk:
             continue
@@ -745,6 +763,8 @@ DECK_DIR = Path.cwd()
 # （文字の無い図形は文字の後ろにあるものなので、見た目は変わらない）。
 
 HEADER_BOTTOM = 1.38   # これより上から始まる図形は、見出しまわり（ラベル・見出し・リード文）とみなす
+HEADER_NAMES = ("リード文", "CONFIDENTIAL")   # 名前で見出しまわりと分かる図形（keep_drawn の型で使う）
+READ_LAST = ("まとめの一文", "注記")   # 描いた順のまま読む型（keep_drawn）で、最後に読ませる図形の名前（この順）
 DECORATIVE_URI = "{C183D7F6-B498-43B3-948B-1728B52AA6E4}"
 ADEC_NS = "http://schemas.microsoft.com/office/drawing/2017/decorative"
 _SHAPE_TAGS = {qn("p:sp"), qn("p:pic"), qn("p:graphicFrame"), qn("p:grpSp"), qn("p:cxnSp")}
@@ -757,7 +777,7 @@ def _c_nv_pr(el):
 def set_alt(shape, text):
     """図形に代替テキスト（読み上げられる説明）を付ける。"""
     el = shape._element if hasattr(shape, "_element") else shape
-    _c_nv_pr(el).set("descr", plain(as_text(text)))
+    _c_nv_pr(el).set("descr", clean_text(plain(as_text(text))))
     return shape
 
 
@@ -775,7 +795,7 @@ def add_hidden_title(slide, text):
         f'<p:spPr><a:xfrm><a:off x="{int(Inches(0.6))}" y="{int(Inches(-1.2))}"/>'
         f'<a:ext cx="{int(Inches(8))}" cy="{int(Inches(0.8))}"/></a:xfrm></p:spPr>'
         '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="2800"/>'
-        f'<a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>')
+        f'<a:t>{escape(as_text(text))}</a:t></a:r></a:p></p:txBody></p:sp>')
     slide.shapes._spTree.append(etree.fromstring(xml))
 
 
@@ -834,6 +854,7 @@ def order_for_reading(slide, first=(), keep_drawn=False):
 
     first: 先に読ませる図形の名前（add_text の label）。例: ツリーの根。
     keep_drawn: True なら、読む図形は描いた順のまま（型の描き方がすでに読む順のとき）。
+    まとめの一文と注記（READ_LAST）だけは最後に回す。
     カード（文字の無い箱）の中の図形はカードごとにまとめ、カードのすぐ上に接して置いた
     図形（process の矢羽根など）もそのカードの組に入れる。"""
     tree = slide.shapes._spTree
@@ -895,25 +916,36 @@ def order_for_reading(slide, first=(), keep_drawn=False):
         bs = [box[m] for m in members] + ([box[key_el]] if key_el in box else [])
         return (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs))
 
+    names = {el: (_c_nv_pr(el).get("name") if _c_nv_pr(el) is not None else "") for el in content}
     if keep_drawn:
-        # 見出しまわり（上端が本文より上の図形）だけは見た目の順、残りは描いた順
+        # 見出しまわり（上端が本文より上の図形）だけは見た目の順、残りは描いた順。
+        # まとめの一文と注記は本体より先に描かれる（style.body）ので、最後（まとめ → 注記）に回す
+        # 見出しまわりは「下端が境目より上」の図形と、名前で分かるもの（リード文・CONFIDENTIAL）・題名。
+        # 上端だけで決めると、本体の図形（棒の上の値など）が境目ちょうどに来たときに揺れる
         top_lim = int(HEADER_BOTTOM * 914400)
-        header = _rows([el for el in content if box[el][1] < top_lim], key=lambda e: box[e])
-        ordered = header + [el for el in content if el not in header]
+
+        def in_header(el):
+            ph = el.find(".//" + qn("p:ph"))
+            return (box[el][3] <= top_lim or names[el] in HEADER_NAMES
+                    or (ph is not None and ph.get("type") in ("title", "ctrTitle")))
+        header = _rows([el for el in content if in_header(el)], key=lambda e: box[e])
+        rest = [el for el in content if el not in header]
+        tail = [el for nm in READ_LAST for el in rest if names[el] == nm]
+        ordered = header + [el for el in rest if el not in tail] + tail
     else:
         glist = [(k, v, gbox(v, k)) for k, v in groups.items()]
         ordered = []
         for k, v, _ in _rows(glist, key=lambda g: g[2]):
             ordered += _rows(v, key=lambda e: box[e])
     # 先に読ませる図形（名前で指定）
-    names = {el: (_c_nv_pr(el).get("name") if _c_nv_pr(el) is not None else "") for el in ordered}
     head = [el for nm in first for el in ordered if names[el] == nm]
     if head:
-        # 見出しまわりの直後に入れる
+        # 見出しまわりの直後に入れる（見出しが 2 行のときは、リード文が HEADER_BOTTOM より下に来る。
+        # リード文も見出しまわりなので、その後ろに入れる）
         top_lim = int(HEADER_BOTTOM * 914400)
         rest = [el for el in ordered if el not in head]
         k = 0
-        while k < len(rest) and box[rest[k]][1] < top_lim:
+        while k < len(rest) and (box[rest[k]][1] < top_lim or names[rest[k]] == "リード文"):
             k += 1
         ordered = rest[:k] + head + rest[k:]
     # ページの題名（タイトルのプレースホルダー）は、上にラベルやバッジがあっても最初に読む

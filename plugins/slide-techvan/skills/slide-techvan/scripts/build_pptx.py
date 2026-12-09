@@ -8,8 +8,10 @@ deck.json の書き方は references/slide-types.md を参照。
 生成後、文字数の超過やはみ出しの可能性があれば「確認が必要な点」として表示する。
 
 終了コード: 0 = 作成できた（確認が必要な点があっても 0）、1 = 作成できなかった
+（表示された理由を直す。型名（type）の誤りは 1）
 """
 import argparse
+import difflib
 import json
 import sys
 from pathlib import Path
@@ -44,6 +46,10 @@ APP_XML = (
 
 class DeckError(Exception):
     """deck.json の内容の誤り（日本語のメッセージを持つ）。"""
+
+
+class SaveError(Exception):
+    """作った資料を保存できなかった（同じ名前のファイルを PowerPoint で開いている、など）。"""
 
 
 def remove_all_slides(prs):
@@ -84,48 +90,164 @@ def scrub_package(prs):
             prs.part.drop_rel(rId)
 
 
+def type_name(t):
+    """型名をそろえる（大文字と _ で書かれていても探せるように。例: Next_Actions → next-actions）。"""
+    return t.strip().lower().replace("_", "-")
+
+
+# 無い型の名前を書いたときに示す、意味の近い型（自動では置き換えない。示すだけ）
+TYPE_HINTS = {
+    "image": "figure", "photo": "figure", "picture": "figure", "screenshot": "figure",
+    "timeline": "schedule", "gantt": "schedule", "roadmap": "schedule",
+    "pie": "chart", "bar": "chart", "line": "chart", "graph": "chart",
+    "title": "cover", "end": "closing", "thanks": "closing",
+    "steps": "process", "flow": "process", "funnel": "pyramid",
+    "qa": "faq", "q&a": "faq", "toc": "agenda",
+    "stat": "kpi", "metric": "kpi", "number": "kpi",
+}
+
+
+def near_types(name):
+    """無い型の名前に近い型（意味の近いもの → 綴りの近いもの）。"""
+    near = [TYPE_HINTS[name]] if name in TYPE_HINTS else []
+    near += [n for n in difflib.get_close_matches(name, list(renderers.REGISTRY), n=3, cutoff=0.7)
+             if n not in near]
+    return near
+
+
 def check_deck(deck):
     if not isinstance(deck, dict):
         raise DeckError("deck.json の一番外側は { … } （オブジェクト）にしてください")
     slides = deck.get("slides")
-    if not isinstance(slides, list) or not slides:
+    if not isinstance(slides, list):
         raise DeckError("deck.json に \"slides\": [ … ] （スライドのリスト）がありません")
+    if not slides:
+        raise DeckError("deck.json の \"slides\" が空です。スライドを 1 枚以上書いてください")
+    unknown = []
     for i, sd in enumerate(slides, start=1):
         if not isinstance(sd, dict):
             raise DeckError(f"{i}枚目のスライドが {{ … }} （オブジェクト）になっていません")
-        if not sd.get("type"):
+        t = sd.get("type")
+        if not t:
             raise DeckError(f"{i}枚目のスライドに \"type\" がありません")
+        if not isinstance(t, str):
+            raise DeckError(f"{i}枚目のスライドの \"type\" は、型の名前を文字で書いてください（例 \"bullets\"）")
+        if type_name(t) not in renderers.REGISTRY:
+            near = near_types(type_name(t))
+            unknown.append(f"{i}枚目の型「{t}」" + (f"（近い名前: {'・'.join(near)}）" if near else ""))
+    if unknown:
+        # 誤りは全部まとめて示す（1 回に 1 つずつ直さなくて済むように）
+        raise DeckError(f"{'、'.join(unknown)}はありません。"
+                        "意図した型かを references/slide-types.md で確かめて直してください")
+
+
+def _clean(v, found):
+    """v の中の文字列の制御文字を整える（K.clean_text）。直した所があれば found に True を入れる。"""
+    if isinstance(v, str):
+        new = K.clean_text(v)
+        if new != v:
+            found.append(True)
+        return new
+    if isinstance(v, list):
+        return [_clean(x, found) for x in v]
+    if isinstance(v, dict):
+        return {k: _clean(x, found) for k, x in v.items()}
+    return v
+
+
+def clean_deck(deck):
+    """deck を作る前に整える（deck そのものを書き換える。あとの文面の確認も同じ内容を見る）。
+
+    型名は REGISTRY の書き方（小文字と -）にそろえる。既存の資料から取り出した文字に混じる
+    制御文字は、縦タブ（PowerPoint の段落の中の改行）を改行にし、そのほかを取り除いて、1 回だけ警告する。"""
+    where = []
+    for key in list(deck):
+        if key == "slides":
+            continue
+        found = []
+        deck[key] = _clean(deck[key], found)
+        if found and "資料全体の項目" not in where:
+            where.append("資料全体の項目")
+    for i, sd in enumerate(deck["slides"], start=1):
+        found = []
+        for key in list(sd):
+            sd[key] = _clean(sd[key], found)
+        if found:
+            where.append(f"{i}枚目")
+        sd["type"] = type_name(sd["type"])
+    if where:
+        K.WARN.add("文字に制御文字（縦タブ・改ページ・復帰など）が入っていたので整えました"
+                   f"（{'・'.join(where)}）。縦タブと復帰は改行に、ほかは取り除いています。表示を確かめてください")
+
+
+def check_title(slide, t, i, seen):
+    """見出しの無い本文ページと、同じ見出しのページを警告する
+    （読み上げソフトやスライドの一覧は、ページを見出しで区別する）。seen: 見出し → 最初に出た枚数。"""
+    if t == "closing":
+        return
+    ph = slide.shapes.title
+    title = "".join(ph.text_frame.text.split()) if ph is not None else ""
+    if not title:
+        if t not in ("cover", "section"):
+            K.WARN.add("見出し（title）がありません。本文ページには見出しを書いてください")
+    elif title in seen:
+        K.WARN.add(f"見出しが {seen[title]}枚目と同じです。ページごとに違う見出しにしてください"
+                   + ("（目次を再掲するときは、見出しに今の章を入れる）" if t == "agenda" else ""))
+    else:
+        seen[title] = i
 
 
 # 型ごとの読み上げ順の指定（order_for_reading の引数）。ツリーは根を先に読み、
-# 枝と葉は描いた順（枝 → その葉）のまま読ませる
-READING = {"tree": {"first": ("ツリーの根",), "keep_drawn": True}}
+# 枝と葉は描いた順（枝 → その葉）のまま読ませる。
+# 図の型（ウォーターフォール・ベン図）と、案の比較・引用・Q&A も、描いた順がそのまま読む順
+# （棒ごと・集まりごと・案ごと・発言ごと・質問ごと）なので、描いた順のまま読ませる
+READING = {
+    "tree": {"first": ("ツリーの根",), "keep_drawn": True},
+    "waterfall": {"keep_drawn": True},
+    "venn": {"keep_drawn": True},
+    "options": {"keep_drawn": True},
+    "quote": {"keep_drawn": True},
+    "faq": {"keep_drawn": True},
+}
 
 
 def build(deck, out_path, template=TEMPLATE, base_dir=None):
-    """base_dir: figure の画像の相対パスの基準（deck.json のフォルダ。省略すると今のフォルダ）。"""
+    """base_dir: figure の画像の相対パスの基準（deck.json のフォルダ。省略すると今のフォルダ）。
+    deck は、型名と制御文字を整えた形に書き換える（clean_deck）。"""
+    # 警告は呼び出しごとに集め直す（同じプロセスで続けて呼んでも、前の資料の警告を持ち越さない）
+    K.WARN.items = []
+    K.WARN.where = ""
     check_deck(deck)
+    clean_deck(deck)
     K.DECK_DIR = Path(base_dir) if base_dir else Path.cwd()
     prs = Presentation(str(template))
     remove_all_slides(prs)
     set_properties(prs, deck)
     style = make_style(prs, deck)
+    titles = {}
     for i, sd in enumerate(deck["slides"], start=1):
-        t = sd.get("type")
+        t = sd["type"]
         K.WARN.where = f"{i}枚目（{t}）: "
-        fn = renderers.REGISTRY.get(t)
-        if fn is None:
-            K.WARN.add(f"未対応の型です: {t}。references/slide-types.md の型を使ってください")
-            continue
         before = len(prs.slides)
-        fn(style, sd)
-        # 読み上げ順を見た目の順にそろえ、文字の無い図形を装飾用にする
-        for slide in list(prs.slides)[before:]:
-            K.order_for_reading(slide, **READING.get(t, {}))
+        try:
+            renderers.REGISTRY[t](style, sd)
+            # 読み上げ順を見た目の順にそろえ、文字の無い図形を装飾用にする
+            for slide in list(prs.slides)[before:]:
+                K.order_for_reading(slide, **READING.get(t, {}))
+                check_title(slide, t, i, titles)
+        except DeckError:
+            raise
+        except Exception as e:  # noqa: BLE001 - 型の中の例外は、何枚目かを付けた日本語の理由に変える
+            raise DeckError(f"{i}枚目（{t}）を作れませんでした。このページの書き方を "
+                            "references/slide-types.md の例と見比べてください"
+                            f"（{type(e).__name__}: {e}）") from e
     K.WARN.where = ""
     style.finish()
     scrub_package(prs)
-    prs.save(str(out_path))
+    try:
+        prs.save(str(out_path))
+    except PermissionError as e:
+        raise SaveError(str(out_path)) from e
     return K.WARN.items
 
 
@@ -163,14 +285,18 @@ def main():
     out = Path(args.out) if args.out else default_out(deck_path)
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        print(f"保存先のフォルダを作れませんでした: {out.parent}\n"
+              "書き込める場所を -o で指定して、もう一度実行してください。")
+        return 1
+    try:
         warnings = build(deck, out, args.template, base_dir=deck_path.resolve().parent)
     except DeckError as e:
         print(f"作成できませんでした: {e}")
         return 1
-    except PermissionError:
-        print(f"保存できませんでした: {out}\n"
-              "同じ名前のファイルを PowerPoint で開いていれば閉じてから、もう一度実行してください。")
-        return 1
+    except SaveError:
+        # 保存（prs.save）で権限の誤りになったときだけ。画像を読めないなど、ほかの権限の誤りはここに来ない
+        return save_failed(out)
     except SystemExit:
         raise
     print(f"作成しました: {out}")
@@ -182,6 +308,12 @@ def main():
         print("確認が必要な点はありません")
     print_text_notes(deck)
     return 0
+
+
+def save_failed(out):
+    print(f"保存できませんでした: {out}\n"
+          "同じ名前のファイルを PowerPoint で開いていれば閉じてから、もう一度実行してください。")
+    return 1
 
 
 def print_text_notes(deck):

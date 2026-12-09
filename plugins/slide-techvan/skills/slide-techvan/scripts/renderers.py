@@ -41,6 +41,14 @@ def as_items(items):
     return out
 
 
+def as_texts(v):
+    """文字列のリストにそろえる（リストの代わりに文字列 1 つが来ても、1 文字ずつに分けず 1 項目として扱う。
+    types_plan.py の _texts と同じそろえ方）。"""
+    if not v:
+        return []
+    return [K.as_text(it.get("text", "")) for it in as_items(v)]
+
+
 def check_count(items, lo, hi, what):
     n = len(items)
     if n < lo or n > hi:
@@ -97,6 +105,11 @@ def bullets(style, sd):
     need = max(h + dd for h, dd in blocks)
     pitch = min(a.h / n, need + (0.62 if has_detail else 0.5))
     pitch = max(pitch, min(a.h / n, need + 0.2))
+    if need > a.h / n + 0.01:
+        # 項目は等間隔に置くので、いちばん背の高い項目が 1 項目分の間隔に入らなければ収まらない。
+        # 間隔は必要な高さより小さくしない（詰めると、補足と次の要点の文字が重なる）
+        K.WARN.add("箇条書きが枠に収まりません。項目を減らすか、文を短くするか、callout・note・lead を外してください")
+        pitch = need
     y = a.y
     for i, (it, (hh, dh)) in enumerate(zip(items, blocks)):
         style.marker(s, a.x, y + (hh - d) / 2, it.get("mark", i + 1), mk, icon=it.get("icon"))
@@ -127,9 +140,12 @@ def kpi(style, sd):
     check_count(items, 1, 4, "数字の項目")
     if not items:
         return
+    if any("text" in it and "value" not in it for it in items):
+        # 文字列だけの項目は、数字も項目名も表示されない
+        K.WARN.add("数字の項目（items）は {label, value, unit} で書いてください（文字列だけの項目は表示されません）")
     n = len(items)
     gap = style.gutter()
-    points = sd.get("points") or []
+    points = as_texts(sd.get("points"))
     tile_h = min(a.h, 3.2) if not points else min(a.h * 0.62, 2.8)
     tile_w = (a.w - gap * (n - 1)) / n
     if n == 1:
@@ -217,7 +233,8 @@ def icon_large(sd, items):
 
 def card_needed_height(style, it, w, size=13, large=False):
     """カード1枚に必要な高さの見積もり。"""
-    inner_w = w - 0.44
+    # 内側の幅は、実際のカード（style.card）と同じ余白から計算する（食い違うと、折り返しの境目で 1 行ずれる）
+    inner_w = w - 2 * style.CARD_PAD
     h = style.card_header_h(it, w, large)
     body = K.plain(it.get("body", ""))
     points = it.get("points") or []
@@ -287,6 +304,20 @@ def cards(style, sd):
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff")
 
 
+def _add_image(s, data, name, x, y, w, h, alt, valign="m"):
+    """画像を置く（K.add_image）。読めない画像・大きすぎる画像は、警告して None を返す
+    （資料の作成は止めず、画像なしで続ける）。"""
+    from PIL import Image  # python-pptx が使う Pillow
+    try:
+        return K.add_image(s.shapes, data, x, y, w, h, alt, valign=valign)
+    except Image.DecompressionBombError:
+        K.WARN.add(f"画像「{name}」が大きすぎます（長辺を 4000 ピクセルほどに縮めてください）")
+    except (OSError, ValueError):
+        # 中身が画像でない・壊れている（PIL.UnidentifiedImageError は OSError の一種）、PowerPoint に入れられない形式
+        K.WARN.add(f"画像「{name}」を読めませんでした（壊れているか、PNG・JPEG ではありません）")
+    return None
+
+
 @register("figure")
 def figure(style, sd):
     """画像（画面の写し・図）。image: 画像のファイル（deck.json のフォルダからの相対パスか、絶対パス）
@@ -296,24 +327,32 @@ def figure(style, sd):
     c = style.c
     alt = K.as_text(sd.get("alt", "")).strip()
     caption = K.as_text(sd.get("caption", "")).strip()
-    points = [K.as_text(p) for p in (sd.get("points") or []) if K.as_text(p).strip()]
+    points = [p for p in as_texts(sd.get("points")) if p.strip()]
     if not alt:
         K.WARN.add("figure には、何の画像かを書いた alt（代替テキスト）が必要です")
         alt = caption or K.plain(sd.get("title", "")) or "画像"
     if points:
         check_count(points, 2, 4, "図の要点")
     data = None
+    name = ""
     if sd.get("image"):
         path = Path(K.as_text(sd["image"]))
         if not path.is_absolute():
             path = K.DECK_DIR / path
+        name = path.name
         if path.suffix.lower() not in IMAGE_EXT:
             K.WARN.add(f"画像「{path.name}」は使えない形式です（PNG・JPEG などにしてください。SVG は使えません）")
-        elif not path.exists():
-            K.WARN.add(f"画像が見つかりません: {path}")
         else:
-            data = path.read_bytes()
+            try:
+                found = path.is_file()   # フォルダに入る権限が無いと、ここで PermissionError になる
+                data = path.read_bytes() if found else None
+            except OSError:
+                found = True
+                K.WARN.add(f"画像「{path.name}」を開けませんでした（ファイルを読む権限があるか確かめてください）")
+            if not found:
+                K.WARN.add(f"画像が見つかりません: {path}")
     elif sd.get("illustration"):
+        name = K.as_text(sd["illustration"])
         data = K.illustration_bytes(K.as_text(sd["illustration"]))
         if data is None:
             K.WARN.add(f"イラスト「{sd['illustration']}」はありません。references/slide-types.md の「イラスト」の一覧の名前にしてください")
@@ -329,8 +368,10 @@ def figure(style, sd):
     else:
         iw = a.w
     ih = a.h - (cap_h + 0.08 if caption else 0)
+    pic = None
     if data is not None:
-        pic = K.add_image(s.shapes, data, a.x, a.y, iw, ih, alt, valign="t" if points else "m")
+        pic = _add_image(s, data, name, a.x, a.y, iw, ih, alt, valign="t" if points else "m")
+    if pic is not None:
         bottom = (pic.top + pic.height) / 914400
         # 画像の輪郭（白い画像が地に溶けないように、細い線で囲む）
         pic.line.color.rgb = K.rgb(c["card_border"])
@@ -500,10 +541,58 @@ def render_table(style, s, a, header, rows, col_widths=None, aligns=None, emph_c
             tf.word_wrap = True
             p = tf.paragraphs[0]
             K.set_paragraph(p, align, 1.0)
-            K.write_runs(p, text, fsize, color, bold=bold, emph_color=style.c.get("emph"),
+            K.write_runs(p, text, fsize, color, bold=bold, emph_color=style.emph_for(color),
                          font=style.font("ja"), latin=style.font("latin"))
             _cell_border(cell, tc["line"], 0.75, ("L", "R", "T", "B"))
     return min(total, a.h)
+
+
+def _table_cells(header, rows):
+    """table 型の header と rows を、文字列の表（どの行も見出しと同じ列の数）にそろえる。
+    空のセル（null）は空文字にし、{列名: 値} で書いた行は見出しの順に取り出す。
+    リストでない行・列の数が見出しと違う行は警告する（値が黙って欠けないように）。"""
+    header = [K.as_text(h) for h in header]
+    ncol = len(header)
+
+    def key(v):
+        # {列名: 値} の列名と見出しは、** と制御文字・前後の空白を除いた形で比べる
+        return K.plain(K.clean_text(K.as_text(v))).strip()
+    hkeys = [key(h) for h in header]
+    out = []
+    for i, r in enumerate(rows, start=1):
+        if isinstance(r, dict):
+            byk = {key(k): v for k, v in r.items()}
+            extra = [key(k) for k in r if key(k) not in hkeys]
+            if extra:
+                K.WARN.add(f"表の {i} 行目に、見出し（header）に無い列名があります（{'・'.join(extra)}）。"
+                           "その値は表示されません")
+            cells = [byk.get(h) for h in hkeys]
+        elif isinstance(r, (list, tuple)):
+            cells = list(r)
+            if len(cells) > ncol:
+                K.WARN.add(f"表の {i} 行目に列が {len(cells)} 個あります（見出しは {ncol} 列）。"
+                           "余った列は表示されません")
+            elif len(cells) < ncol:
+                K.WARN.add(f"表の {i} 行目に列が {len(cells)} 個しかありません（見出しは {ncol} 列）。"
+                           "足りない列は空欄になります")
+        else:
+            K.WARN.add(f"表の {i} 行目がリスト（[ … ]）になっていません")
+            cells = [r]
+        cells = [K.as_text(v) for v in cells[:ncol]]
+        out.append(cells + [""] * (ncol - len(cells)))
+    return header, out
+
+
+def _table_index(v, n, what):
+    """0〜n-1 の番号にそろえる（"2" のように文字列で書いた数も受け付ける）。範囲の外や数でないものは、警告して None。"""
+    try:
+        k = -1 if isinstance(v, bool) else int(v)
+    except (TypeError, ValueError):
+        k = -1
+    if not 0 <= k < n:
+        K.WARN.add(f"{what} は 0〜{n - 1} の番号にしてください（いまは {v}）")
+        return None
+    return k
 
 
 @register("table")
@@ -521,14 +610,31 @@ def table(style, sd):
     if not header or not rows:
         K.WARN.add("表には header と rows が必要です")
         return
+    if not isinstance(header, (list, tuple)) or not isinstance(rows, (list, tuple)):
+        K.WARN.add("表の header と rows は、リスト（[ … ]）で書いてください")
+        return
     if len(rows) > 10:
         K.WARN.add(f"表の行が {len(rows)} 行あります（10 行以内を推奨。分けるか要約してください）")
     if len(header) > 7:
         K.WARN.add(f"表の列が {len(header)} 列あります（7 列以内を推奨）")
+    header, rows = _table_cells(header, rows)
+    ncol = len(header)
+    widths = sd.get("col_widths")
+    if widths and not (isinstance(widths, (list, tuple)) and len(widths) == ncol and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in widths)):
+        K.WARN.add(f"col_widths は、列と同じ {ncol} 個の数（列幅の比率）にしてください。列幅は自動で決めました")
+        widths = None
     hl = sd.get("highlight_row")
-    hl = [hl] if isinstance(hl, int) else (hl or [])
-    used = render_table(style, s, a, header, rows, sd.get("col_widths"), sd.get("align"),
-                        sd.get("emphasis_col"), highlight_rows=hl)
+    if hl is None or hl is False:
+        hl = []
+    elif not isinstance(hl, (list, tuple)):
+        hl = [hl]
+    hl = [k for k in (_table_index(v, len(rows), "highlight_row") for v in hl) if k is not None]
+    emph = sd.get("emphasis_col")
+    if emph is not None and emph is not False:
+        emph = _table_index(emph, ncol, "emphasis_col")
+    used = render_table(style, s, a, header, rows, widths, sd.get("align"), emph, highlight_rows=hl)
+    note = style.note_text(note).strip() if note else ""
     if note:
         K.max_chars_warn(note, 60, "注記")
         style.note(s, Area(a.x, a.y + used + 0.12, a.w, 0.34), note)

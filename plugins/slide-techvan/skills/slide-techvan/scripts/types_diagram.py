@@ -24,6 +24,11 @@ def _index(v, n):
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < n else None
 
 
+def _finite(v):
+    """有限の数か（True・False、NaN・Infinity は数に数えない）。"""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _z(style):
     return {k: style.size(k, d) for k, d in (("item_head", 20), ("body", 18), ("body_small", 14),
                                              ("caption", 12))}
@@ -111,7 +116,7 @@ def venn(style, sd):
     sets = sets[:3]
     n = len(sets)
     center = _s(sd.get("center"))
-    points = [K.as_text(p) for p in (sd.get("points") or []) if K.as_text(p).strip()]
+    points = [p for p in (K.as_text(it.get("text", "")) for it in as_items(sd.get("points"))) if p.strip()]
     if points:
         check_count(points, 2, 3, "ベン図の要点")
     for st in sets:
@@ -170,8 +175,6 @@ def venn(style, sd):
             mid = (sum(p[0] for p in cs) / 3, sum(p[1] for p in cs) / 3 + r * 0.05)
             lw = r * 0.95
         _region(s, path, c["primary"])
-        style.text(s, mid[0] - lw / 2, mid[1] - 0.4, lw, 0.8, center, z["body"], c["on_primary"],
-                   bold=True, align="c", anchor="m", fit_min=12, label="重なりの言葉")
     # それぞれの集まりの名前は、重ならないところ（円の外寄り）に置く
     if n == 3:
         spots = [(cs[0][0], cs[0][1] - r * 0.55), (cs[1][0] - r * 0.48, cs[1][1] + r * 0.22),
@@ -190,8 +193,11 @@ def venn(style, sd):
             style.text(s, x - tw / 2, y + 0.1, tw, 0.6, st["note"], note_pt, c["text"],
                        align="c", anchor="t", fit_min=12, label="集まりの補足")
     # 2 つずつの重なり（3 個のとき）
+    if n == 2 and as_items(sd.get("overlaps")):
+        K.WARN.add("overlaps は、集まり（sets）が 3 個のときだけ描きます（2 個のときの重なりは center に書いてください）")
     if n == 3:
         g = (sum(p[0] for p in cs) / 3, sum(p[1] for p in cs) / 3)
+        pairs = set()
         for ov in as_items(sd.get("overlaps")):
             pair = ov.get("sets") or []
             if (not isinstance(pair, list) or len(pair) != 2
@@ -199,12 +205,20 @@ def venn(style, sd):
                 K.WARN.add("overlaps の sets は、0〜2 の番号 2 つにしてください（例 [0, 1]）")
                 continue
             i, j = pair
+            if (min(i, j), max(i, j)) in pairs:
+                K.WARN.add(f"overlaps に同じ組（[{i}, {j}]）が 2 回あります。2 つ目は描きません（1 つにまとめてください）")
+                continue
+            pairs.add((min(i, j), max(i, j)))
             mx, my = (cs[i][0] + cs[j][0]) / 2, (cs[i][1] + cs[j][1]) / 2
             # 2 つだけが重なるところの中ほど（中心の強調の外側）
             px, py = mx + (mx - g[0]) * 1.25, my + (my - g[1]) * 1.25
             K.max_chars_warn(ov.get("label", ""), 6, "重なりの言葉")
             style.text(s, px - r * 0.3, py - 0.3, r * 0.6, 0.6, ov.get("label", ""), z["body_small"],
                        c["heading"], bold=True, align="c", anchor="m", fit_min=12, label="重なりの言葉")
+    # 全部が重なるところの言葉は、集まりの名前と 2 つずつの重なりのあとに描く（読み上げで結論として最後に読む）
+    if center:
+        style.text(s, mid[0] - lw / 2, mid[1] - 0.4, lw, 0.8, center, z["body"], c["on_primary"],
+                   bold=True, align="c", anchor="m", fit_min=12, label="重なりの言葉")
     if points:
         px = a.x + dw + gap
         style.text(s, px, a.y + a.h * 0.15, a.right - px, a.h * 0.7, points, z["body"], c["text"],
@@ -245,8 +259,9 @@ def pyramid(style, sd):
     total = lh * n + gap * (n - 1)
     y0 = a.y + (a.h - total) / 2
     vals = [ly.get("value") for ly in layers]
-    honest = funnel and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
-                            for v in vals)
+    honest = funnel and all(_finite(v) and v > 0 for v in vals)
+    if funnel and not honest and any(v is not None for v in vals):
+        K.WARN.add("ファネルの value は、全部の段に 0 より大きい数で書いてください（そろっていないので、幅を数に合わせていません）")
 
     def width_at(i, bottom):
         """i 段目の上（bottom=False）または下の幅。"""
@@ -308,11 +323,16 @@ def _fmt(v):
     return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.1f}"
 
 
+def _minus(v):
+    """負の数は、増減の値と同じ「−」（U+2212）を付けて書く。"""
+    return ("−" if v < 0 else "") + _fmt(abs(v))
+
+
 @register("waterfall")
 def waterfall(style, sd):
     """ウォーターフォール（始まりの合計 → 増減 → 終わりの合計）。
     items: [{label, value, kind}]。kind は "total"（合計。最初と最後）・"subtotal"（途中の小計。1 個まで）・
-    省略で増減（value は +64・-38 のように符号付き）。合計の value を省くと計算した値を使う。
+    省略で増減（value は 64・-38 のような数。減少は負の数）。合計の value を省くと計算した値を使う。合計は負でもよい。
     unit: 単位（任意）、highlight: 一番伝えたい増減の番号（任意、1 個）。"""
     s, a = style.body(sd)
     c = style.c
@@ -322,8 +342,11 @@ def waterfall(style, sd):
     if len(items) < 3:
         return
     items = items[:8]
-    if items[0].get("kind") != "total" or not isinstance(items[0].get("value"), (int, float)):
+    if items[0].get("kind") != "total" or items[0].get("value") is None:
         K.WARN.add("ウォーターフォールの最初の棒は、value のある合計（\"kind\": \"total\"）にしてください")
+        return
+    if not _finite(items[0]["value"]):
+        K.WARN.add("ウォーターフォールの最初の棒の value は数で書いてください（例 240。\"240\" のように引用符で囲まない）")
         return
     hl = _index(sd.get("highlight"), len(items))
     unit = _s(sd.get("unit"))
@@ -341,10 +364,10 @@ def waterfall(style, sd):
                 run = float(v)
             elif isinstance(v, (int, float)) and abs(float(v) - run) > 1e-6:
                 K.WARN.add(f"「{it.get('label', '')}」の value（{_fmt(v)}）が、足し上げた値（{_fmt(run)}）と合いません")
-            bars.append((it.get("label", ""), 0.0, run, "total", run, i))
+            bars.append((it.get("label", ""), min(0.0, run), max(0.0, run), "total", run, i))
         else:
-            if not isinstance(v, (int, float)) or isinstance(v, bool):
-                K.WARN.add(f"「{it.get('label', '')}」の value は数（+64・-38 など）にしてください")
+            if not _finite(v):
+                K.WARN.add(f"「{it.get('label', '')}」の value は数で書いてください（例 64・-38。引用符や + は付けない）")
                 continue
             if v == 0:
                 K.WARN.add(f"「{it.get('label', '')}」は 0 なので描きません（注記に書いてください）")
@@ -355,12 +378,15 @@ def waterfall(style, sd):
     if subtotals > 1:
         K.WARN.add("途中の小計は 1 個までにしてください（多いときは 2 枚に分ける）")
     if bars[-1][3] != "total":
-        bars.append(("合計", 0.0, run, "total", run, None))
+        bars.append(("合計", min(0.0, run), max(0.0, run), "total", run, None))
     vmin = min(0.0, min(b[1] for b in bars))
-    vmax = max(b[2] for b in bars)
+    vmax = max(0.0, max(b[2] for b in bars))
     step = _nice((vmax - vmin) / 4)
     top = math.ceil(vmax / step) * step
     bot = math.floor(vmin / step) * step
+    if top == bot:
+        K.WARN.add("ウォーターフォールの合計と増減がすべて 0 なので、棒を描けません（value を確かめてください）")
+        return
     # 目盛り・凡例の場所
     ax_w = 0.75
     leg_h = 0.4
@@ -371,6 +397,10 @@ def waterfall(style, sd):
     def Y(v):
         return py + ph * (top - v) / (top - bot)
 
+    # 値を棒の下に書く棒（減少・負の合計）が目盛りの下端に近いと、値が棒の名前に重なる。
+    # そのときは目盛りを下に 1 つ足して、値を書く場所を空ける
+    if any(b[4] < 0 and Y(b[1]) + 0.34 > py + ph + 0.08 for b in bars):
+        bot = (math.floor(vmin / step) - 1) * step
     if unit:
         style.text(s, a.x, a.y - 0.05, ax_w + 1.5, 0.3, f"（{unit}）", z["caption"], c["text_muted"],
                    anchor="m", label="単位")
@@ -379,7 +409,7 @@ def waterfall(style, sd):
         v = bot + j * step
         y = Y(v)
         K.add_line(s.shapes, px, y, px + pw, y, c["rule"] if v else c["text_faint"], 0.75 if v else 1.0)
-        style.text(s, a.x, y - 0.15, ax_w - 0.1, 0.3, _fmt(v), z["caption"], c["text_muted"], align="r",
+        style.text(s, a.x, y - 0.15, ax_w - 0.1, 0.3, _minus(v), z["caption"], c["text_muted"], align="r",
                    anchor="m", label="目盛り")
     nb = len(bars)
     pitch = pw / nb
@@ -398,22 +428,22 @@ def waterfall(style, sd):
             fill, line = "FFFFFF", c["primary"]
         bar = K.add_box(s.shapes, bx, Y(hi), bw, max(0.02, Y(lo) - Y(hi)), fill=fill, line=line,
                         line_w=1.0)
-        K.set_alt(bar, f"{K.plain(label)}: " + (_fmt(v) if kind == "total" else
+        K.set_alt(bar, f"{K.plain(label)}: " + (_minus(v) if kind == "total" else
                                                 ("+" if v > 0 else "−") + _fmt(abs(v))) + (unit or ""))
-        # 値（合計と増加は棒の上、減少は棒の下）
-        txt = _fmt(v) if kind == "total" else ("+" if v > 0 else "−") + _fmt(abs(v))
-        ly = Y(hi) - 0.34 if kind in ("total", "up") else Y(lo) + 0.04
-        style.text(s, bx - 0.3, ly, bw + 0.6, 0.3, txt, z["body_small"],
-                   c["emph"] if focal else c["heading"], bold=True, align="c", anchor="m",
-                   label="棒の値")
-        # 名前
+        # 名前（値より先に描く。読み上げで「名前 → 値」の順になる）
         style.text(s, px + pitch * i + 0.04, py + ph + 0.08, pitch - 0.08, lab_h - 0.08, label,
                    z["body_small"], c["heading"], bold=focal or kind == "total", align="c", anchor="t",
                    fit_min=12, label="棒の名前")
+        # 値（合計と増加は棒の上、減少と負の合計は棒の下）
+        txt = _minus(v) if kind == "total" else ("+" if v > 0 else "−") + _fmt(abs(v))
+        ly = Y(lo) + 0.04 if v < 0 else Y(hi) - 0.34
+        style.text(s, bx - 0.3, ly, bw + 0.6, 0.3, txt, z["body_small"],
+                   c["emph"] if focal else c["heading"], bold=True, align="c", anchor="m",
+                   label="棒の値")
         # つなぎの線（この棒のあとの累計の高さを、次の棒まで運ぶ）
         if prev is not None:
             K.add_line(s.shapes, prev[0], Y(prev[1]), bx, Y(prev[1]), c["text_muted"], 0.75)
-        prev = (bx + bw, lo if kind == "down" else hi)
+        prev = (bx + bw, v if kind == "total" else (lo if kind == "down" else hi))
     # 凡例
     ly = a.bottom - leg_h + 0.08
     x = px
@@ -435,16 +465,24 @@ def swimlane(style, sd):
     s, a = style.body(sd)
     c = style.c
     z = _z(style)
-    lanes = [K.as_text(x) for x in (sd.get("lanes") or [])]
+    lanes = [K.as_text(it.get("text", "")) for it in as_items(sd.get("lanes"))]
     check_count(lanes, 2, 5, "担当（lanes）")
     steps = as_items(sd.get("steps"))
     if len(steps) > 9:
         K.WARN.add(f"手順が {len(steps)} 個あります（9 個まで。多いときは全体図と詳しい図の 2 枚に分ける）")
+    if not steps:
+        K.WARN.add("スイムレーンの手順（steps）がありません（[{id, lane, label}] の形で書いてください）")
     if len(lanes) < 2 or not steps:
         return
     ids = []
     for i, st in enumerate(steps):
         st["id"] = _s(st.get("id") or f"s{i + 1}")
+        if st["id"] in ids:
+            K.WARN.add(f"steps の id「{st['id']}」が 2 回あります（手順「{st.get('label', '')}」）。"
+                       "id は手順ごとに別の名前にしてください")
+            st["id"] = f"s{i + 1}"
+            while st["id"] in ids:
+                st["id"] += "_"
         ln = st.get("lane")
         if isinstance(ln, str) and ln in lanes:
             ln = lanes.index(ln)
@@ -461,6 +499,8 @@ def swimlane(style, sd):
     by = {st["id"]: st for st in steps}
     flows = [f for f in flows if _s(f.get("from")) in by and _s(f.get("to")) in by
              or K.WARN.add(f"flows の from・to（{f.get('from')} → {f.get('to')}）が steps の id にありません")]
+    flows = [f for f in flows if _s(f["from"]) != _s(f["to"])
+             or K.WARN.add(f"flows の from と to が同じです（{f['from']} → {f['to']}）。この矢印は描きません")]
     if len([f for f in flows if f.get("kind") != "loop"]) > 12:
         K.WARN.add("矢印が多すぎます（12 本まで）")
     # 列: 前の手順より右に置く（差し戻しの矢印は数えない）。同じ担当・同じ列には並べない
@@ -509,7 +549,8 @@ def swimlane(style, sd):
                         line=c["primary"], line_w=1.25, geom="round", radius=0.06)
         ink = c["on_primary"] if focal else c["heading"]
         note = st.get("note", "")
-        style.text(s, x + 0.08, y + 0.04, bw - 0.16, bh / 2 + (0.18 if not note else 0) - 0.04,
+        # 補足が無い手順は、名前を箱の中央に置く（補足があるときは上半分）
+        style.text(s, x + 0.08, y + 0.04, bw - 0.16, (bh / 2 if note else bh - 0.04) - 0.04,
                    st.get("label", ""), z["body_small"], ink, bold=True, align="c",
                    anchor="b" if note else "m", fit_min=12, label="手順の名前")
         if note:
@@ -539,6 +580,10 @@ def swimlane(style, sd):
         k, m = lst.index(f), len(lst)
         return y + bh * (k + 1) / (m + 1)
 
+    def name(i):
+        """警告に書く手順の名前（名前が無ければ id）。"""
+        return K.plain(by[i].get("label", "")) or i
+
     for f in flows:
         fr, to = _s(f["from"]), _s(f["to"])
         (x1, y1), (x2, y2) = pos[fr], pos[to]
@@ -550,6 +595,7 @@ def swimlane(style, sd):
             sy, ey = port(outs[fr], f, y1), port(ins[to], f, y2)
             if abs(sy - ey) < 1e-6:
                 _arrow(s, x1 + bw, sy, x2, ey, color, dash=dash)
+                segs = [(x1 + bw, sy, x2, ey)]
                 lx, ly = (x1 + bw + x2) / 2, sy - 0.32
             else:
                 g = gaps[col[fr]]
@@ -558,11 +604,13 @@ def swimlane(style, sd):
                 K.add_line(s.shapes, x1 + bw, sy, mx, sy, color, 1.25, dash=dash)
                 K.add_line(s.shapes, mx, sy, mx, ey, color, 1.25, dash=dash)
                 _arrow(s, mx, ey, x2, ey, color, dash=dash)
+                segs = [(x1 + bw, sy, mx, sy), (mx, sy, mx, ey), (mx, ey, x2, ey)]
                 lx, ly = mx + 0.08 + 0.6, (sy + ey) / 2 - 0.15
         elif kind == "vertical":
             down = y2 > y1
             sy, ey = (y1 + bh, y2) if down else (y1, y2 + bh)
             _arrow(s, x1 + bw / 2, sy, x1 + bw / 2, ey, color, dash=dash)
+            segs = [(x1 + bw / 2, sy, x1 + bw / 2, ey)]
             lx, ly = x1 + bw / 2 + 0.08 + 0.6, (sy + ey) / 2 - 0.15
         else:
             # 差し戻し（左へ戻る）: 下を回る点線
@@ -570,7 +618,17 @@ def swimlane(style, sd):
             K.add_line(s.shapes, x1 + bw / 2, y1 + bh, x1 + bw / 2, below, color, 1.25, dash="dash")
             K.add_line(s.shapes, x1 + bw / 2, below, x2 + bw / 2, below, color, 1.25, dash="dash")
             _arrow(s, x2 + bw / 2, below, x2 + bw / 2, y2 + bh, color, dash="dash")
+            segs = [(x1 + bw / 2, y1 + bh, x1 + bw / 2, below), (x1 + bw / 2, below, x2 + bw / 2, below),
+                    (x2 + bw / 2, below, x2 + bw / 2, y2 + bh)]
             lx, ly = (x1 + x2 + bw) / 2, below + 0.02
+        # 矢印の線が、出どころ・行き先以外の箱の中を通っていないか（箱の縁に触れるだけなら数えない）
+        hit = [i for i in ids if i not in (fr, to) and any(
+            min(xa, xb) < pos[i][0] + bw - 0.01 and max(xa, xb) > pos[i][0] + 0.01
+            and min(ya, yb) < pos[i][1] + bh - 0.01 and max(ya, yb) > pos[i][1] + 0.01
+            for (xa, ya, xb, yb) in segs)]
+        if hit:
+            K.WARN.add(f"矢印（{name(fr)} → {name(to)}）が、手順「{'」「'.join(name(i) for i in hit)}」の箱を横切ります。"
+                       "手順の並びか flows を見直してください")
         if label:
             K.max_chars_warn(label, 8, "矢印の言葉")
             style.text(s, lx - 0.6, ly, 1.2, 0.3, label, z["caption"], color, bold=True, align="c",

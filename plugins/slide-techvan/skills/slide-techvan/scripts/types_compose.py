@@ -418,6 +418,16 @@ def options(style, sd):
             _recolor(box, fill=fill, line=fill)
         style.text(s, x + 0.15, ty, tw, name_h, name, ns, on if hl else c["heading"], bold=True,
                    align="c", anchor="m", label="案の名前", line_spacing=1.0)
+        if hl:
+            # おすすめのラベル（枠の上の線の上下中央）。読み上げで案の名前の直後に読まれるよう、ここで描く
+            label = "おすすめ"
+            ps = z["body_small"]
+            pw = _pill_w(label, ps, 1.2)
+            px = frame.x + (frame.w - pw) / 2
+            b = K.add_box(s.shapes, px, frame.y - pill_h / 2, pw, pill_h,
+                          fill=fill, geom="pill")
+            style.text(s, 0, 0, 0, 0, label, ps, on, bold=True, align="c",
+                       anchor="m", shape=b, margin=0.03)
         com = comments[j] if j < len(comments) else ""
         if com:
             style.text(s, x + 0.15, ty + name_h + 0.06, tw, com_h + 0.02, com, cs,
@@ -441,17 +451,9 @@ def options(style, sd):
                 K.max_chars_warn(v, 16, "評価の文字")
                 style.text(s, x + 0.12, y, ow - 0.24, row_h, v, txt_size, c["text"], align="c",
                            anchor="m", fit_min=9, label="評価の文字")
-    # 4) おすすめの枠とラベル（ラベルは枠の上の線の上下中央）
+    # 4) おすすめの枠（文字の無い枠は読み上げ順の並べ替えでラベルの下に回るので、ラベルは枠の線の上に見える）
     if frame:
         _outline(style, s, frame, fill, 2.0)
-        label = "おすすめ"
-        ps = z["body_small"]
-        pw = _pill_w(label, ps, 1.2)
-        px = frame.x + (frame.w - pw) / 2
-        b = K.add_box(s.shapes, px, frame.y - pill_h / 2, pw, pill_h,
-                      fill=fill, geom="pill")
-        style.text(s, 0, 0, 0, 0, label, ps, on, bold=True, align="c",
-                   anchor="m", shape=b, margin=0.03)
 
 
 # ====================================================================== matrix（2×2）
