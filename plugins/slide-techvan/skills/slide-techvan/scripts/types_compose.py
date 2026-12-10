@@ -566,6 +566,50 @@ def _axis(v):
     return {"label": "", "low": "", "high": ""}
 
 
+def _summary_alt(s, a, parts):
+    """図のまとめ（文のリスト）を代替テキストにして、本体の枠の左上（a.x, a.y）に置いた透明で小さな図形に付ける
+    （types_diagram.py の _summary_holder と同じ置き方。本体の図形より先に描く）。文字は持たないので、読み上げでは
+    代替テキストだけが 1 回、見出しまわりのすぐ後に読まれる（order_for_reading の見た目の順で、本体のいちばん左上）。
+    まとめが無ければ置かない。"""
+    text = "".join(p for p in parts if p)
+    if text:
+        K.set_alt(K.add_box(s.shapes, a.x, a.y, 0.01, 0.01, name="読み上げ用の図の説明"), text)
+
+
+def _plain1(v):
+    """まとめの文に入れる言葉（強調の印と改行を除き、図の文字と同じく日本語と英数字の間の空白を取る）。"""
+    return K.tidy_ja(K.plain(_s(v)).replace("\n", "")).strip()
+
+
+def _matrix_summary(xa, ya, quads, hl):
+    """マトリクスのまとめの文（軸の向きと、象限ごとに何があるか）。象限の項目は、それぞれの文字が読まれる。"""
+    xl, yl = _plain1(xa["label"]), _plain1(ya["label"])
+    axes = []
+    for name, label, ends in (("縦軸", yl, (("上", ya["high"]), ("下", ya["low"]))),
+                              ("横軸", xl, (("左", xa["low"]), ("右", xa["high"])))):
+        ends = "、".join(f"{d}が{_plain1(e)}" for d, e in ends if _plain1(e))
+        if label or ends:
+            axes.append(f"{name}は{label}（{ends}）" if label and ends else f"{name}は{label or ends}")
+    said = []
+    for i, (pos, q) in enumerate(zip(("左上", "右上", "左下", "右下"), quads)):
+        r, col = divmod(i, 2)
+        mean = "・".join(f"{lb}が{_plain1(e)}" for lb, e in ((yl, ya["high"] if r == 0 else ya["low"]),
+                                                             (xl, xa["low"] if col == 0 else xa["high"]))
+                        if lb and _plain1(e))
+        what = (f"「{_plain1(q['title'])}」" if _plain1(q["title"])
+                else "・".join(f"「{_plain1(x)}」" for x in q["items"] if _plain1(x)) or "空き")
+        said.append(f"{pos}" + (f"（{mean}）" if mean else "") + f"は{what}")
+    if not axes and all(w.endswith("は空き") for w in said):
+        return []
+    parts = ["4つの象限のマトリクス。"]
+    if axes:
+        parts.append("、".join(axes) + "。")
+    parts.append("、".join(said) + "。")
+    if hl is not None:
+        parts.append(f"強調は{('左上', '右上', '左下', '右下')[hl]}。")
+    return parts
+
+
 def _quad(q):
     """象限をそろえる。文字だけなら名前、リストなら項目とみなす（位置は変えない）。"""
     if q is None or q == "":
@@ -606,6 +650,8 @@ def matrix(style, sd):
         for t in q["items"]:
             K.max_chars_warn(t, item_max, "象限の項目")
 
+    # 図のまとめ（軸の向きと、どの象限に何があるか）の代替テキスト。本体のはじめに置く
+    _summary_alt(s, a, _matrix_summary(xa, ya, quads, hl))
     z = _scale(style)
     ts, ws = z["body"], z["caption"]      # 軸と象限の名前（ラベル）・軸の両端の言葉
     yw, xh = 1.0, 0.68                    # 縦軸の名前の列（意図した見出しの列）と、横軸の行

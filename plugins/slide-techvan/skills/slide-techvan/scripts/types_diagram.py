@@ -142,6 +142,36 @@ def _region(s, pts_paths, fill, line=None):
     return K.add_path(s.shapes, x, y, w, h, cmds, fill=fill, line=line, size=size)
 
 
+# 図の関係（どの集まりが重なるか・誰から誰へ渡すか）をまとめた代替テキストを持たせる図形の名前と大きさ（インチ）。
+# 図の文字は 1 つずつ読まれるが、それだけでは重なりや矢印の向きが伝わらないので、まとめを 1 つだけ足す
+SUMMARY_NAME = "読み上げ用の図の説明"   # figure の図の説明（caption）と分けるため「読み上げ用の」を付ける
+SUMMARY_SIZE = 0.01
+
+
+def _summary_holder(s, a):
+    """図のまとめの代替テキストを持たせる、透明で小さな図形を本体の枠の左上（a.x, a.y）に置く（文字は持たない）。
+    本体の図形より先に描く。代替テキストのある図形は order_for_reading で読む図形として残り（装飾用にならない）、
+    見た目の順では本体のいちばん左上なので見出しまわりのすぐ後、描いた順のまま読む型（READING の keep_drawn）でも
+    本体のはじめに読まれる。文字を持たないので、読み上げでは代替テキストだけが 1 回読まれる。
+    代替テキストは描き終えてから _summary_set で付ける。"""
+    return K.add_box(s.shapes, a.x, a.y, SUMMARY_SIZE, SUMMARY_SIZE, name=SUMMARY_NAME)
+
+
+def _summary_set(holder, parts):
+    """まとめ（文のリスト。空の文は除く）を代替テキストにする。まとめが無ければ図形を取り除く。"""
+    text = "".join(p for p in parts if p)
+    if text:
+        K.set_alt(holder, text)
+    else:
+        holder._element.getparent().remove(holder._element)
+
+
+def _q(v):
+    """まとめの文に入れる名前（強調の印と改行を除き、図の文字と同じく日本語と英数字の間の空白を取って「」で囲む）。"""
+    t = K.tidy_ja(K.plain(K.as_text(v)).replace("\n", "")).strip()
+    return f"「{t}」" if t else ""
+
+
 # ====================================================================== ベン図
 
 # 文字数の目安（lead・callout・note を付けないときに入る全角の数の 9 割ほど。references/slide-types.md の venn の節と
@@ -250,6 +280,9 @@ def venn(style, sd):
               (ox + 2 * r, oy + r + r * math.sqrt(3) / 2)]
     else:
         cs = [(ox + r, oy + r), (ox + 2 * r, oy + r)]
+    # 図のまとめ（どの集まりが重なるか）の代替テキスト。本体のはじめに置き、描き終えてから文を付ける
+    holder = _summary_holder(s, a)
+    said = []
     # 円（淡い塗りを重ねると、重なりが自然に濃くなる）
     for (cx, cy) in cs:
         o = K.add_box(s.shapes, cx - r, cy - r, 2 * r, 2 * r, fill=c["primary"], line=c["primary"],
@@ -349,6 +382,7 @@ def venn(style, sd):
                 K.WARN.add(f"overlaps に同じ組（[{i}, {j}]）が 2 回あります。2 つ目は描きません（1 つにまとめてください）")
                 continue
             pairs.add((min(i, j), max(i, j)))
+            said.append((i, j, ov.get("label", "")))
             mx, my = (cs[i][0] + cs[j][0]) / 2, (cs[i][1] + cs[j][1]) / 2
             # 2 つだけが重なるところの中ほど（中心の強調の外側）
             px, py = mx + (mx - g[0]) * 1.25, my + (my - g[1]) * 1.25
@@ -388,6 +422,18 @@ def venn(style, sd):
         style.text(s, px, a.y + a.h * 0.15, a.right - px, a.h * 0.7, points, z["body"], c["text"],
                    anchor="m", fit_min=14, label="図の要点", bullet="・", bullet_color=c["primary"],
                    para_space=8)
+    _summary_set(holder, _venn_summary(sets, said, center))
+
+
+def _venn_summary(sets, said, center):
+    """ベン図のまとめの文（集まりの名前・2 つずつの重なり・全部の重なり）。補足と要点は、それぞれの文字が読まれる。"""
+    n = len(sets)
+    names = [_q(st.get("label")) or f"{k + 1}つ目の集まり" for k, st in enumerate(sets)]
+    parts = [f"ベン図。{'、'.join(names)}の{n}つの集まり。"]
+    parts += [f"{names[i]}と{names[j]}の重なりは{_q(text)}。" for i, j, text in said if _q(text)]
+    if _q(center):
+        parts.append(f"{'3つすべて' if n == 3 else '2つ'}の重なりは{_q(center)}。")
+    return parts
 
 
 # ====================================================================== ピラミッド・ファネル
@@ -747,6 +793,8 @@ def swimlane(style, sd):
     cw = (a.right - gx) / ncol
     bw = min(2.4, cw - 0.24)
     bh = min(lane_h - 0.24, 0.95)
+    # 図のまとめ（誰から誰へ何を渡すか）の代替テキスト。本体のはじめに置く
+    _summary_set(_summary_holder(s, a), _swim_summary(lanes, by, flows, hl))
     for j, name in enumerate(lanes):
         y = a.y + j * lane_h
         if j % 2 == 0:
@@ -872,3 +920,24 @@ def swimlane(style, sd):
                            "言葉を短くするか、手順の並びか flows を見直してください")
             style.text(s, lx - 0.6, ly, 1.2, 0.3, label, z["caption"], color, bold=True, align="c",
                        anchor="m", label="矢印の言葉")
+
+
+def _swim_summary(lanes, by, flows, hl):
+    """スイムレーンのまとめの文（担当と、矢印ごとに、どの担当のどの手順からどの手順へ渡すか）。
+    手順の名前と補足は、それぞれの文字が読まれる。"""
+    def lane(i):
+        return K.tidy_ja(K.plain(lanes[by[i]["_lane"]])).replace("\n", "").strip() or f"{by[i]['_lane'] + 1}段目"
+
+    def step(i):
+        return _q(by[i].get("label")) or f"「{i}」"
+
+    parts = [f"スイムレーン。担当は{'、'.join(_q(x) or f'{k + 1}段目' for k, x in enumerate(lanes))}。"]
+    for f in flows:
+        fr, to = _s(f["from"]), _s(f["to"])
+        dest = step(to) if by[fr]["_lane"] == by[to]["_lane"] else f"{lane(to)}の{step(to)}"
+        note = "、".join(x for x in ("差し戻し" if f.get("kind") == "loop" else "",
+                                     K.tidy_ja(K.plain(_s(f.get("label")))).replace("\n", "").strip()) if x)
+        parts.append(f"{lane(fr)}の{step(fr)}から{dest}へ" + (f"（{note}）" if note else "") + "。")
+    if hl in by:
+        parts.append(f"強調は{step(hl)}。")
+    return parts

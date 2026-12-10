@@ -6,6 +6,8 @@
 
 deck.json の書き方は references/slide-types.md を参照。
 生成後、文字数の超過やはみ出しの可能性があれば「確認が必要な点」として表示する。
+読み上げ（見出し・代替テキスト）の確認（check_access.py）の指摘も、ここに出る。読み上げ順は出さない
+（並べ替えのコードの誤りで、deck.json では直せないため。関門と check_access.py の単体の実行で調べる）。
 
 終了コード: 0 = 作成できた（確認が必要な点があっても 0）、1 = 作成できなかった
 （表示された理由を直す。型名（type）の誤りは 1）
@@ -14,6 +16,7 @@ import argparse
 import difflib
 import json
 import sys
+import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -182,11 +185,12 @@ def clean_deck(deck):
 
 def check_title(slide, t, i, seen):
     """見出しの無い本文ページと、同じ見出しのページを警告する
-    （読み上げソフトやスライドの一覧は、ページを見出しで区別する）。seen: 見出し → 最初に出た枚数。"""
+    （読み上げソフトやスライドの一覧は、ページを見出しで区別する）。seen: 見出し → 最初に出た枚数。
+    見出しは空白を除き、全角・半角をそろえて（NFKC）比べる（文面の確認 check_text.py と同じ。「２名」と「2名」は同じ見出し）。"""
     if t == "closing":
         return
     ph = slide.shapes.title
-    title = "".join(ph.text_frame.text.split()) if ph is not None else ""
+    title = unicodedata.normalize("NFKC", "".join(ph.text_frame.text.split())) if ph is not None else ""
     if not title:
         if t not in ("cover", "section"):
             K.WARN.add("見出し（title）がありません。本文ページには見出しを書いてください")
@@ -195,6 +199,61 @@ def check_title(slide, t, i, seen):
                    + ("（目次を再掲するときは、見出しに今の章を入れる）" if t == "agenda" else ""))
     else:
         seen[title] = i
+
+
+def check_access_slide(slide, t):
+    """読み上げの確認（check_access.py。見出し・代替テキスト）の指摘を「確認が必要な点」に足す。
+    見出しの有無は check_title が本文ページを見るので、ここでは表紙・章扉・最終ページだけ見る。作成の成否には関係させない。
+    読み上げ順は見ない（order_for_reading の並べ方の誤りで、deck.json では直せない。関門が見本・limits・依頼の資料で調べる）。"""
+    try:
+        import check_access
+        notes = check_access.check_slide(slide, title=t in ("cover", "section", "closing"), order=False)
+    except Exception as e:  # noqa: BLE001 - 読み上げの検査が失敗しても作成は成功のまま
+        notes = [f"読み上げの確認ができませんでした（{type(e).__name__}）"]
+    for msg in notes:
+        K.WARN.add(msg)
+
+
+def notes_paragraphs(v):
+    """発表者ノート（speaker_notes）を段落のリストにする。文字の中の改行と、リストの 1 個が 1 段落。
+    数は文字にする。強調の印（**）は取り除く（ノートでは強調しない。日本語と接する前後の空白も、
+    スライドと同じく取る）。辞書と true / false は書き方の誤りなので、警告してその所は書かない。"""
+    paras = []
+    bad = []
+
+    def walk(x):
+        if isinstance(x, (list, tuple)):
+            for y in x:
+                walk(y)
+        elif isinstance(x, (dict, bool)):
+            bad.append(x)
+        elif x is not None:
+            text = "".join(t for t, _ in K.split_emphasis(K.tidy_ja(K.as_text(x))))
+            paras.extend(line.rstrip() for line in text.split("\n"))
+
+    walk(v)
+    if bad:
+        K.WARN.add("発表者ノート（speaker_notes）の書き方が違います。文字か、文字のリストで書いてください"
+                   "（いまの書き方の所はノートに書きません）")
+    while paras and not paras[0].strip():
+        paras.pop(0)
+    while paras and not paras[-1].strip():
+        paras.pop()
+    return paras
+
+
+def write_notes(slide, v):
+    """speaker_notes をスライドの発表者ノート（ノートの欄）に書く。書くものが無ければノートを作らない。"""
+    paras = notes_paragraphs(v)
+    if not paras:
+        return
+    tf = slide.notes_slide.notes_text_frame
+    if tf is None:
+        K.WARN.add("テンプレートに発表者ノートの欄が無いため、speaker_notes を書けませんでした")
+        return
+    tf.text = paras[0]
+    for t in paras[1:]:
+        tf.add_paragraph().text = t
 
 
 # 型ごとの読み上げ順の指定（order_for_reading の引数）。ツリーは根を先に読み、
@@ -232,9 +291,13 @@ def build(deck, out_path, template=TEMPLATE, base_dir=None):
         try:
             renderers.REGISTRY[t](style, sd)
             # 読み上げ順を見た目の順にそろえ、文字の無い図形を装飾用にする
-            for slide in list(prs.slides)[before:]:
+            new = list(prs.slides)[before:]
+            for slide in new:
                 K.order_for_reading(slide, **READING.get(t, {}))
                 check_title(slide, t, i, titles)
+                check_access_slide(slide, t)
+            if new and sd.get("speaker_notes") is not None:
+                write_notes(new[0], sd["speaker_notes"])
         except DeckError:
             raise
         except Exception as e:  # noqa: BLE001 - 型の中の例外は、何枚目かを付けた日本語の理由に変える

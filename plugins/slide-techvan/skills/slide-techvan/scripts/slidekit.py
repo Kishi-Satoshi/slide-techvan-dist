@@ -6,6 +6,7 @@ build_pptx.py と build_template.py の両方から使う。
 import copy
 import json
 import re
+import struct
 import sys
 import unicodedata
 from pathlib import Path
@@ -899,12 +900,376 @@ def illustration_bytes(name):
             return None
 
 
-def add_image(shapes, data, x, y, w, h, alt, name="画像", valign="m"):
-    """画像（バイト列）を (x, y, w, h) の枠に縦横比を保って収め、左右の中央に置く。
-    valign は縦の寄せ（"t" 上・"m" 中央）。置いた画像を返す。"""
+# figure の image に書ける画像のファイルの拡張子（Pillow で読めて、PowerPoint に入れられる形にそろえられるもの）
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".jfif", ".gif", ".bmp", ".tif", ".tiff", ".webp")
+# python-pptx がそのまま入れられる形式（Pillow の形式名）。ほかの形式（WebP など）は PNG か JPEG にして入れる。
+# MPO（スマートフォンの写真に多い、JPEG に別の画像を足した形式）は JPEG にして入れる
+PPTX_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "BMP", "TIFF", "WMF")
+# 壊れた画像で Pillow が出す例外（版と形式で違う。古い版の WebP は RuntimeError、途中で切れたものは EOFError など）。
+# 読めない画像として OSError にそろえる（呼ぶ側が警告にする）。DecompressionBombError はここに入れない（別の警告にする）
+BROKEN_IMAGE_ERRORS = (OSError, ValueError, SyntaxError, EOFError, RuntimeError, IndexError, KeyError,
+                       struct.error, MemoryError)
+# 大きすぎる画像を縮める基準。長い辺が、置く大きさの 220ppi（PowerPoint の「図の圧縮」の「印刷用」と同じ解像度）と
+# 2560 ピクセルの大きい方を超えるときだけ、その大きさまで縮める（2560 ピクセルより小さくは縮めない。
+# PowerPoint で画像を広げたり切り抜いたりしても粗くならないように）
+IMAGE_PPI = 220
+IMAGE_KEEP_PX = 2560
+JPEG_QUALITY = 90
+_EXIF_ORIENTATION = 0x0112
+# 途中で切れた JPEG の、読めなかった所の色（Pillow は灰色の 128 で埋める。Adobe の CMYK は反転して 127）と、
+# 読めない画像とする割合（欠けた所が 9 割以上＝読めた所が 1 割に満たない。全面が灰色の画像を入れないため）
+_JPEG_FILL = (127, 128)
+TRUNCATED_FILL_MAX = 0.9
+# 途中で切れた JPEG の後ろに足して読み直す詰め物（意味の無いデータと終わりの印 FFD9）。読み直して画素が変わらなければ、
+# 欠けたのは終わりの印だけとみなす。変われば、変わった所から下が欠けている。
+# 詰め物のバイトは 0xAA にする。0x55 や 0x00 では、終わりの数バイトだけが欠けたときに、切れたまま読んだ画素と同じに読まれる
+# ことが多く、欠けを見逃した。0xAA でも、まれに同じに読まれて見逃す（終わりの数バイトだけが欠けたとき）
+_JPEG_PAD = b"\xaa" * 65536 + b"\xff\xd9"
+# 切れたまま読んだ画素と詰め物を足して読んだ画素は、長い辺をこのピクセル以下に縮めた写しで比べる（時間とメモリを抑える）
+_COMPARE_PX = 1024
+
+
+class TruncatedImageError(OSError):
+    """途中で切れた JPEG で、ほとんど読めなかったもの（欠けた所が TRUNCATED_FILL_MAX 以上）。読めない画像の一種。"""
+
+
+def _orientation(im):
+    """写真の向き（EXIF の Orientation。1〜8、1 がそのまま）。読めなければ 1。"""
+    try:
+        exif = im.getexif() if hasattr(im, "getexif") else (im._getexif() or {})
+        o = int(exif.get(_EXIF_ORIENTATION, 1) or 1)
+    except Exception:  # noqa: BLE001 - 壊れた EXIF は向きの指定なしとみなす
+        o = _orientation_raw(im.info.get("exif"))
+    return o if 1 <= o <= 8 else 1
+
+
+def _orientation_raw(raw):
+    """EXIF のバイト列から向きを読む（getexif が失敗したとき）。読めなければ 1。
+    Pillow 6.x の getexif は、頭に「Exif\\0\\0」の無い EXIF（WebP の EXIF はこの形）を読めないので、頭を足して読み直す。"""
+    from PIL import Image
+    if not raw or not hasattr(Image, "Exif"):
+        return 1
+    if not raw.startswith(b"Exif\x00\x00"):
+        raw = b"Exif\x00\x00" + raw
+    try:
+        exif = Image.Exif()
+        exif.load(raw)
+        return int(exif.get(_EXIF_ORIENTATION, 1) or 1)
+    except Exception:  # noqa: BLE001 - 壊れた EXIF は向きの指定なしとみなす
+        return 1
+
+
+def _webp_lossy(data):
+    """WebP が不可逆の圧縮（VP8。写真向き）か。可逆の圧縮（VP8L。画面の写し・図向き）や、読めないときは False。
+    RIFF の塊を順に見て、最初の画像の塊の種類で決める（動く WebP は 1 コマ目の中を見る）。"""
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    i = 12
+    while i + 8 <= len(data):
+        tag = data[i:i + 4]
+        if tag == b"VP8 ":
+            return True
+        if tag == b"VP8L":
+            return False
+        if tag == b"ANMF":   # 1 コマ目: 16 バイトの見出しのあとに、そのコマの塊が続く
+            i += 8 + 16
+            continue
+        n = int.from_bytes(data[i + 4:i + 8], "little")
+        i += 8 + n + (n & 1)
+    return False
+
+
+def _upright(im, orientation):
+    """EXIF の向き（_orientation で読んだもの）を画素に反映した画像。ImageOps.exif_transpose と同じ回し方。
+    exif_transpose は使わない（Pillow 6.x では、WebP の EXIF を読めずに何もしないで返すことがある）。
+    TIFF には使わない（TIFF の向きの指定は、Pillow が読み込むときに画素に反映する。もう一度回すと二重になる）。"""
+    from PIL import Image
+    t = getattr(Image, "Transpose", Image)   # Pillow 9.1 より前は Image.ROTATE_90 など
+    steps = {2: [t.FLIP_LEFT_RIGHT], 3: [t.ROTATE_180], 4: [t.FLIP_TOP_BOTTOM],
+             5: [t.TRANSPOSE], 6: [t.ROTATE_270], 7: [t.TRANSVERSE], 8: [t.ROTATE_90]}
+    for step in steps.get(orientation, []):
+        im = im.transpose(step)
+    return im
+
+
+def _has_alpha(im):
+    return im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
+
+
+# ICC プロファイルの色空間（見出しの 16〜19 バイト目）と、それを付けてよい画像の色の形式
+_ICC_SPACE = {"RGB": b"RGB ", "RGBA": b"RGB ", "L": b"GRAY", "LA": b"GRAY", "1": b"GRAY", "I": b"GRAY",
+              "I;16": b"GRAY", "CMYK": b"CMYK"}
+
+
+def _icc_for(icc, mode):
+    """入れ直す画像に付ける ICC プロファイル。色空間が画像の色の形式と合うときだけ返す
+    （CMYK の画像を RGB の PNG にしたときに、CMYK のプロファイルを付けない。PNG に入れられず、読む側に捨てられる）。"""
+    if not isinstance(icc, bytes) or len(icc) < 20:
+        return None
+    return icc if _ICC_SPACE.get(mode) == icc[16:20] else None
+
+
+def _tiff_orientation(im):
+    """TIFF の向きの指定（tag 274。1〜8、1 がそのまま）。無いか読めなければ 1。"""
+    try:
+        o = int(getattr(im, "tag_v2", {}).get(_EXIF_ORIENTATION, 1) or 1)
+    except Exception:  # noqa: BLE001 - 壊れた指定は向きの指定なしとみなす
+        return 1
+    return o if 1 <= o <= 8 else 1
+
+
+def _fill_mask(im):
+    """どの色の成分も途中で切れた JPEG の埋め草の色（_JPEG_FILL）の画素だけ 255、ほかは 0 の画像（L）。"""
+    from PIL import ImageChops
+    lut = [255 if v in _JPEG_FILL else 0 for v in range(256)] * len(im.getbands())
+    bands = im.point(lut).split()
+    mask = bands[0]
+    for b in bands[1:]:
+        mask = ImageChops.darker(mask, b)   # すべての成分が埋め草の色の画素だけ 255
+    return mask
+
+
+def _fill_ratio(im):
+    """画素のうち、どの色の成分も埋め草の色のものの割合（0〜1）。"""
+    w, h = im.size
+    return _fill_mask(im).histogram()[255] / float(max(1, w * h))
+
+
+def _small(im):
+    """比べる写し。長い辺が _COMPARE_PX 以下になるまで、整数分の 1 に縮める（升目の平均。小さい画像はそのまま）。"""
+    f = -(-max(im.size) // _COMPARE_PX)
+    if f <= 1:
+        return im
+    if hasattr(im, "reduce"):   # Image.reduce は Pillow 7 から
+        return im.reduce(f)
+    from PIL import Image
+    return im.resize((-(-im.size[0] // f), -(-im.size[1] // f)), Image.BOX)
+
+
+def _changed_box(a, b):
+    """a と b で、どれかの色の成分が違う画素を囲む四角（左, 上, 右, 下）。違う画素が無ければ None。"""
+    from PIL import ImageChops
+    bands = ImageChops.difference(a, b).split()
+    changed = bands[0]
+    for band in bands[1:]:
+        changed = ImageChops.lighter(changed, band)   # どれかの成分が変わった画素が 0 でない
+    return changed.getbbox()
+
+
+def _missing_ratio(cut, padded):
+    """途中で切れた JPEG の欠けた所の割合（0〜1）。比べられないときは None。
+    cut は切れたまま読んだ画像、padded は詰め物（_JPEG_PAD）を足して読んだ画像。
+    縮めた写し（_small）で比べ、変わった画素が無ければ 0（欠けたのは終わりの印だけとみなす。終わりの数バイトだけが
+    欠けたものも、まれに 0 になる。_JPEG_PAD）。変わった画素があれば、
+    最初に変わった行から下にある埋め草の色の画素の数を、画像全体の画素の数で割ったもの（どちらも縮めた写しで数える。
+    詰め物が埋めるのは欠けた所の頭だけなので、変わった画素の数そのものは欠けた割合にならない）。変わった画素があれば、0 にはしない。
+    縮めた写しでは、画像の終わりの数ブロックだけの小さな変わりが平均で消えることがあるので、下の 32 行は原寸でも比べる。"""
+    if padded.size != cut.size or padded.mode != cut.mode or cut.mode not in ("L", "RGB", "CMYK"):
+        return None
+    a = _small(cut)
+    box = _changed_box(a, _small(padded))
+    if box is None:
+        w, h = cut.size
+        tail = (0, max(0, h - 32), w, h)
+        return 1e-6 if _changed_box(cut.crop(tail), padded.crop(tail)) else 0.0
+    w, h = a.size
+    below = _fill_mask(a.crop((0, box[1], w, h))).histogram()[255]
+    return max(below / float(w * h), 1e-6)
+
+
+def _scan_head(data):
+    """JPEG の頭の区切りを、長さに従って順に読む（APP の中＝EXIF のサムネイルなどは見ない）。
+    (最初の走査の区切り SOS が終わりまでそろっているか, リスタートマーカーの間隔 DRI（FFDD）が SOS より前にあるか) を返す。
+    区切りを読めなければ (True, True)（見分けが付かないとき、リスタートマーカーはあるとみなす）。"""
+    i, n = 2, len(data)
+    restart = False
+    while i + 1 < n:
+        if data[i] != 0xFF:
+            return True, True
+        m = data[i + 1]
+        if m == 0xFF:   # 詰め物の FF
+            i += 1
+            continue
+        if m in (0x01, 0xD8) or 0xD0 <= m <= 0xD7:   # 長さの無い印
+            i += 2
+            continue
+        if i + 4 > n:
+            break
+        end = i + 2 + int.from_bytes(data[i + 2:i + 4], "big")
+        if m == 0xDD:
+            restart = True
+        elif m == 0xDA:
+            return end <= n, restart
+        i = end
+    return False, restart
+
+
+def _corner_filled(im):
+    """右下の画素が埋め草の色か（途中で切れた JPEG は、最後に書かれる右下が読めずに埋め草の色になる）。"""
+    px = im.getpixel((im.size[0] - 1, im.size[1] - 1))
+    return all(v in _JPEG_FILL for v in (px if isinstance(px, tuple) else (px,)))
+
+
+def _load_pixels(data, im, fmt):
+    """画像の中身（画素）まで読む。(読んだ画像, 途中で切れていると警告するか) を返す。
+    途中で切れた JPEG（終わりの印 FFD9 だけが無いもの・終わりが欠けたもの）は、Pillow の LOAD_TRUNCATED_IMAGES を
+    この間だけ True にして読み直し（読めた分の画素を使う。読めなかった所は灰色で埋まる。回した写真では上や左右、
+    CMYK の JPEG では黒や濃い灰色に見える）、詰め物（_JPEG_PAD）を足して読んだ画素と比べて、欠けた所の割合を出す
+    （_missing_ratio）。LOAD_TRUNCATED_IMAGES は例外のときも必ず元に戻す。
+    - 0（画素が変わらない。終わりの印だけが無いとみなす）: 警告しない。
+    - 0 より大きく TRUNCATED_FILL_MAX 未満: 警告する。
+    - TRUNCATED_FILL_MAX 以上: TruncatedImageError（ほとんど読めない画像。OSError の一種）。
+    割合が分からないときは警告する。分からないのは、詰め物を足すと読めないもの、大きさや色の形式が変わるもの、
+    比べるときに例外が出たものと、画素が変わらないが、プログレッシブの JPEG・終わりの 32 バイトが 0 ばかり・
+    リスタートマーカーがあって右下が埋め草の色・最初の走査の区切り（SOS）が途中で切れているもの（_scan_head）。
+    そのときは、画素全体のうち埋め草の色のものが TRUNCATED_FILL_MAX 以上なら TruncatedImageError。
+    埋め草と同じ灰色がもとから多い画像は、割合が大きく出て、読めた所があっても TruncatedImageError になることがある。
+    JPEG 以外の切れた画像と、読み直しても読めない JPEG は OSError（読めない画像）。"""
     import io
-    from PIL import Image  # python-pptx が使う Pillow
-    iw, ih = Image.open(io.BytesIO(data)).size
+    from PIL import Image, ImageFile
+    try:
+        im.load()
+        return im, False
+    except OSError as e:
+        if fmt != "JPEG" or "truncated" not in str(e):
+            raise
+    # 終わりが FF なら 00 を足す（FF のあとに詰め物が続くと、知らない印として読まれる）
+    pad = (b"\x00" if data.endswith(b"\xff") else b"") + _JPEG_PAD
+    before = ImageFile.LOAD_TRUNCATED_IMAGES
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        try:
+            padded = Image.open(io.BytesIO(data + pad))
+            padded.load()
+        except BROKEN_IMAGE_ERRORS:
+            padded = None
+    finally:
+        ImageFile.LOAD_TRUNCATED_IMAGES = before
+    try:
+        missing = None if padded is None else _missing_ratio(im, padded)
+    except BROKEN_IMAGE_ERRORS:
+        missing = None
+    del padded
+    # 詰め物を足しても画素が変わらないが、切れているかもしれないもの（分からないとする）:
+    # - プログレッシブの JPEG（走査の切れ目で切れると変わらない）
+    # - 終わりが 0 ばかりの JPEG（後半が 0 で埋まって壊れたもの）
+    # - リスタートマーカーのある JPEG で、マーカーの所で切れたもの（詰め物を飛ばして終わりの印まで進む）。
+    #   右下（最後に書かれる所）が埋め草の色のときだけ、分からないとする
+    # - 最初の走査の区切り（SOS）が途中で切れたもの（Pillow 6.2.2 は読めてしまい、画素が変わらない）
+    # リスタートマーカーと SOS は、頭の区切りを順に読んで見る（_scan_head。EXIF のサムネイルの中の印は見ない）
+    progressive = bool(im.info.get("progressive") or im.info.get("progression"))
+    scan, restart = _scan_head(data)
+    if missing == 0 and (not scan or progressive or data[-32:] == bytes(32)
+                         or (restart and _corner_filled(im))):
+        missing = None
+    if missing is None:
+        missing = _fill_ratio(im) if im.mode in ("L", "RGB", "CMYK") else 0.0
+        if missing < TRUNCATED_FILL_MAX:
+            return im, True
+    if missing >= TRUNCATED_FILL_MAX:
+        raise TruncatedImageError("途中で切れた JPEG で、読めた所が 1 割に満たない")
+    return im, missing > 0
+
+
+def prepare_image(data, w, h, label=""):
+    """画像（バイト列）を PowerPoint に入れる形にそろえる。(バイト列, 幅, 高さ) を返す（幅・高さはピクセル）。
+
+    w・h は置く枠の大きさ（インチ）。label は警告に出す画像の名前（ファイル名）。
+    直すのは次の 3 つで、どれも要らなければ元のバイト列をそのまま返す（画質を落とさない）。
+    - 写真の向き（EXIF の Orientation）を画素に反映する（PowerPoint は向きの指定を見ないことがあり、写真が横倒しになる）。
+    - 置く大きさに対して大きすぎる画像は縮める（IMAGE_PPI・IMAGE_KEEP_PX。資料のファイルが重くならないように）。
+    - python-pptx が入れられない形式（WebP など）は PNG か JPEG にする（MPO は JPEG）。
+    入れ直すときは、透過のある画像と、写真の圧縮でない画像（画面の写し・図・可逆の WebP など）は PNG（文字の輪郭がにじまない）、
+    JPEG の写真と不可逆の WebP（写真）は JPEG（PNG にするとファイルが何倍にも重くなる）にする。
+    色の情報（ICC プロファイル）は残し（色の形式が変わって合わなくなるもの＝CMYK を RGB にしたときなどは付けない）、
+    EXIF（撮影場所などの記録）は入れない。
+    TIFF の向きの指定は Pillow が読み込むときに反映するので、自分では回さず、向きの指定がある TIFF は PNG に入れ直す。
+    途中で切れた JPEG は、読める分を読んで入れ（直すものが無ければ元のまま）、「途中で切れています」と警告する（WARN）。
+    終わりの印 FFD9 だけが無い JPEG（画素はそろっている）は、詰め物を足して読み直しても画素が変わらないので警告しない
+    （プログレッシブの JPEG など、見分けられないものは警告する。終わりの数バイトだけが欠けたものは、まれにこれと見分けられず
+    警告しない）。ほとんど読めない JPEG（欠けた所が 9 割以上）は TruncatedImageError（OSError の一種）にする（_load_pixels）。
+    読めない画像は OSError（PIL.UnidentifiedImageError を含む。Pillow が出すほかの例外も OSError にそろえる）か ValueError、
+    大きすぎる画像は PIL.Image.DecompressionBombError になる（呼ぶ側で警告にする）。"""
+    import io
+    from PIL import Image
+    try:
+        im = Image.open(io.BytesIO(data))
+        fmt = (im.format or "").upper()
+        animated = fmt == "GIF" and getattr(im, "n_frames", 1) > 1
+        # TIFF の向きの指定は、Pillow が読み込むときに画素に反映する（読み込んだあとの大きさは回したあとの大きさ）。
+        # PowerPoint が TIFF の向きの指定を見るかは分からないので、向きの指定がある TIFF は PNG に入れ直す
+        tiff_turned = fmt == "TIFF" and _tiff_orientation(im) != 1
+        if fmt != "WMF":
+            # 中身まで読む（途中で終わっている画像・Pillow が読めない画像を、ここで「読めない画像」にする。
+            # 読まずに元のまま入れると、警告なしで壊れた画像が資料に入る。後半が 0 で埋まった画像など、
+            # Pillow が読める壊れ方は見つけられない）。
+            # 途中で切れた JPEG だけは、読める分を読んで入れ、警告する（終わりの印だけが無い JPEG はよくあり、
+            # 画素はそろっているので警告しない。見分け方は _load_pixels）。欠けた所は、回した写真では上や左右に、
+            # CMYK の JPEG では黒っぽく出るので、場所と色を決めつけずに確かめてもらう
+            im, truncated = _load_pixels(data, im, fmt)
+            if truncated:
+                WARN.add((f"画像「{label}」は" if label else "画像が") + "途中で切れています（JPEG の終わりが欠けています）。"
+                         "プレビューの画像で、灰色や黒で欠けた所が無いか確かめ、あれば元の画像を入れ直してください")
+        raw = im.size
+    except OSError:
+        raise
+    except BROKEN_IMAGE_ERRORS as e:   # 古い Pillow は、壊れた WebP で RuntimeError を出す
+        raise OSError(f"{type(e).__name__}: {e}") from e
+    iw, ih = raw
+    if iw <= 0 or ih <= 0:   # 壊れた画像（古い Pillow は、高さ 0 の PNG を開ける）
+        raise OSError(f"画像の大きさが {iw}x{ih} です")
+    if fmt == "WMF":   # 図（ベクター）は画素にしない
+        return data, iw, ih
+    orientation = 1 if fmt == "TIFF" else _orientation(im)
+    if orientation in (5, 6, 7, 8):   # 90 度回す向き（縦と横が入れ替わる）
+        iw, ih = ih, iw
+    k = min(w / iw, h / ih)
+    keep = max(IMAGE_KEEP_PX, int(max(iw, ih) * k * IMAGE_PPI + 0.999))
+    shrink = max(iw, ih) > keep and not animated   # 動く GIF は、縮めると動かなくなるのでそのまま
+    convert = fmt not in PPTX_IMAGE_FORMATS or tiff_turned
+    if orientation == 1 and not shrink and not convert:
+        return data, iw, ih
+    try:
+        icc = im.info.get("icc_profile")
+        if orientation != 1:
+            im = _upright(im, orientation)
+        if im.mode == "P" or (im.mode in ("1", "L", "RGB") and "transparency" in im.info):
+            im = im.convert("RGBA" if _has_alpha(im) else "RGB")   # 色の表のままでは、なめらかに縮められない
+        if shrink:
+            r = keep / float(max(im.size))
+            size = (max(1, int(round(im.size[0] * r))), max(1, int(round(im.size[1] * r))))
+            im = im.resize(size, getattr(Image, "Resampling", Image).LANCZOS)  # Resampling は Pillow 9.1 から
+        photo = fmt in ("JPEG", "MPO") or (fmt == "WEBP" and _webp_lossy(data))
+        jpeg = photo and not _has_alpha(im)
+        if jpeg and im.mode not in ("RGB", "L", "CMYK"):
+            im = im.convert("RGB")
+        elif not jpeg and im.mode not in ("1", "L", "LA", "I", "I;16", "RGB", "RGBA"):
+            im = im.convert("RGBA" if _has_alpha(im) else "RGB")
+        out = io.BytesIO()
+        # exif=b"": 元の画像の EXIF を書かない（Pillow 8.x の PNG は、指定しないと元の EXIF を書く）。
+        # icc_profile も必ず渡す（PNG は、渡さないと元の画像の ICC を書く。色の形式に合わないときは None で付けない）
+        opts = {"icc_profile": _icc_for(icc, im.mode), "exif": b""}
+        if jpeg:
+            im.save(out, "JPEG", quality=JPEG_QUALITY, **opts)
+        else:
+            im.save(out, "PNG", **opts)
+    except BROKEN_IMAGE_ERRORS as e:   # Pillow は壊れた画像で SyntaxError・RuntimeError なども出す
+        if convert:
+            # そのままでは入れられない形式なので、読めない画像として扱う（呼ぶ側が警告にする）
+            raise OSError(f"{type(e).__name__}: {e}") from e
+        # 入れ直せない画像（珍しい色の形式など）は、python-pptx が入れられる形式なら元のまま入れる
+        return data, raw[0], raw[1]
+    return out.getvalue(), im.size[0], im.size[1]
+
+
+def add_image(shapes, data, x, y, w, h, alt, name="画像", valign="m", label=""):
+    """画像（バイト列）を (x, y, w, h) の枠に縦横比を保って収め、左右の中央に置く。
+    valign は縦の寄せ（"t" 上・"m" 中央）。label は警告に出す画像の名前（ファイル名）。置いた画像を返す。
+    写真の向き・大きすぎる画像・入れられない形式は、prepare_image で直してから入れる。"""
+    import io
+    data, iw, ih = prepare_image(data, w, h, label=label)
     k = min(w / iw, h / ih)
     pw, ph = iw * k, ih * k
     top = y if valign == "t" else y + (h - ph) / 2
@@ -1051,9 +1416,16 @@ def order_for_reading(slide, first=(), keep_drawn=False):
     cards = [el for el in deco if el.tag == qn("p:sp")
              and (box[el][2] - box[el][0]) * (box[el][3] - box[el][1]) >= min_area]
 
+    header_top = int(HEADER_BOTTOM * 914400)
+
     def above(el):
-        """el のすぐ下に接しているカード（el より十分に背の高いもの）。無ければ None。"""
+        """el のすぐ下に接しているカード（el より十分に背の高いもの）。無ければ None。
+        見出しまわり（タイトルのプレースホルダーと、上端が HEADER_BOTTOM より上の図形）はカードの組に入れない
+        （2 行の見出しの下端は本文のカードのすぐ上に来るが、見出しは見出しまわりとして先に読む）。"""
         l, t, r, b = box[el]
+        ph = el.find(".//" + qn("p:ph"))
+        if t < header_top or (ph is not None and ph.get("type") in ("title", "ctrTitle")):
+            return None
         for cd in cards:
             cl, ct, cr, cb = box[cd]
             over = min(r, cr) - max(l, cl)

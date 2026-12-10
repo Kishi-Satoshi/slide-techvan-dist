@@ -360,20 +360,23 @@ def cards(style, sd):
 
 # ====================================================================== 画像（図）
 
-IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff")
+IMAGE_EXT = K.IMAGE_EXT   # 書ける画像の拡張子（WebP・.jfif も。入れる前に slidekit の prepare_image でそろえる）
 
 
 def _add_image(s, data, name, x, y, w, h, alt, valign="m"):
     """画像を置く（K.add_image）。読めない画像・大きすぎる画像は、警告して None を返す
-    （資料の作成は止めず、画像なしで続ける）。"""
+    （資料の作成は止めず、画像なしで続ける）。途中で切れた JPEG は、警告して入れる
+    （ほとんど読めないもの＝読めた所が 1 割に満たないものは、K.TruncatedImageError で、入れずに警告する。K.prepare_image）。"""
     from PIL import Image  # python-pptx が使う Pillow
     try:
-        return K.add_image(s.shapes, data, x, y, w, h, alt, valign=valign)
+        return K.add_image(s.shapes, data, x, y, w, h, alt, valign=valign, label=name)
     except Image.DecompressionBombError:
         K.WARN.add(f"画像「{name}」が大きすぎます（長辺を 4000 ピクセルほどに縮めてください）")
+    except K.TruncatedImageError:   # OSError の一種なので、OSError より先に捕まえる
+        K.WARN.add(f"画像「{name}」は途中で切れていて、ほとんど読めませんでした（元の画像を入れ直してください）")
     except (OSError, ValueError):
         # 中身が画像でない・壊れている（PIL.UnidentifiedImageError は OSError の一種）、PowerPoint に入れられない形式
-        K.WARN.add(f"画像「{name}」を読めませんでした（壊れているか、PNG・JPEG ではありません）")
+        K.WARN.add(f"画像「{name}」を読めませんでした（壊れているか、画像ではありません。PNG・JPEG にしてください）")
     return None
 
 
@@ -400,7 +403,7 @@ def figure(style, sd):
             path = K.DECK_DIR / path
         name = path.name
         if path.suffix.lower() not in IMAGE_EXT:
-            K.WARN.add(f"画像「{path.name}」は使えない形式です（PNG・JPEG などにしてください。SVG は使えません）")
+            K.WARN.add(f"画像「{path.name}」は使えない形式です（PNG・JPEG などにしてください。SVG・HEIC は使えません）")
         else:
             try:
                 found = path.is_file()   # フォルダに入る権限が無いと、ここで PermissionError になる
@@ -494,7 +497,7 @@ NUMERIC = re.compile(r"^[+\-−±]?[\d,，.]+\s*[%％件人回分秒点円倍個
 
 
 def render_table(style, s, a, header, rows, col_widths=None, aligns=None, emph_col=None,
-                 cell_style=None, size_max=13.0, size_min=9.0, grow=True, label="表",
+                 cell_style=None, size_max=None, size_min=9.0, grow=True, label="表",
                  highlight_rows=()):
     """表を描く（ほかの型からも使う）。
 
@@ -502,8 +505,11 @@ def render_table(style, s, a, header, rows, col_widths=None, aligns=None, emph_c
     aligns: {列番号: "l"/"c"/"r"}。emph_col: 太字にする列。
     cell_style(i, j, text) が dict(fill=, color=, bold=, align=) を返すと、そのセルだけ上書きする
     （i は本文の行番号 0〜、j は列番号）。
+    size_max: 文字の大きさの上限。省くとテーマの table_body（14pt）。入らなければ 0.5pt ずつ縮める（12pt まで）。
     戻り値: 実際に使った高さ（インチ）。
     """
+    if size_max is None:
+        size_max = style.size("table_body", 14)
     tc = style.table_colors()
     header = [str(h) for h in header]
     rows = [[str(v) for v in r] for r in rows]

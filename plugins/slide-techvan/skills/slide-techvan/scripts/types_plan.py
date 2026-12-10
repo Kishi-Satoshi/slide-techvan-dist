@@ -409,6 +409,60 @@ def _no_line(fmt):
     fmt.line.fill.background()
 
 
+# 淡い系列の枠（WCAG 1.4.11 非テキストのコントラスト）。塗りとカードの地の差が 3:1 に届かない棒・扇形・折れ線の印は、
+# 形が地から見分けにくいので、地と 3:1 以上の差のある色の細い線で囲む（強調のときの淡い灰色・5 色目以降の色など）。
+# 折れ線の印の形は系列ごとに変える（色の見分けが付かなくても、印の形と凡例で系列が分かるように）。
+# 5 つ目の × は線だけの印なので、線の色を系列の色にする（_marker）。
+# 確認用の画像（preview.py。LibreOffice）は、折れ線の印を系列の線の色で描き、印の塗りと枠の指定を使わない。
+# 印の形は画像で、印の枠は XML（c:marker の a:ln）で確かめる
+EDGE_PT = 1.0
+_MARKERS = (XL_MARKER_STYLE.CIRCLE, XL_MARKER_STYLE.SQUARE, XL_MARKER_STYLE.TRIANGLE,
+            XL_MARKER_STYLE.DIAMOND, XL_MARKER_STYLE.X)
+
+
+def _pale(c, fill):
+    """塗りとカードの地（グラフを置く地）の差が 3:1 に届かない淡い色か。"""
+    return _contrast(fill, c.get("card_bg", WHITE)) < 3.0
+
+
+def _edge(c):
+    """淡い系列を囲む線の色。カードの地と 3:1 以上の差がある役割の色のうち、いちばん淡いもの
+    （淡い文字の色 → 補足の文字の色 → 本文の色。淡い系列を目立たせすぎない）。"""
+    bg = c.get("card_bg", WHITE)
+    return next((c[k] for k in ("text_faint", "text_muted") if k in c and _contrast(c[k], bg) >= 3.0),
+                c["text"])
+
+
+def _outline(c, fmt, fill, else_none=True):
+    """棒・扇形（fmt）の枠。淡い塗りなら _edge の色の細い線で囲み、濃い塗りなら線なし（else_none=False なら変えない）。"""
+    if _pale(c, fill):
+        fmt.line.color.rgb = K.rgb(_edge(c))
+        fmt.line.width = Pt(EDGE_PT)
+    elif else_none:
+        _no_line(fmt)
+
+
+def _marker(c, marker, i, fill, size):
+    """折れ線の印。形は系列の番号 i ごとに変え、淡い色の印は _edge の色の線で囲む（濃い色の印は白い縁で線から浮かせる）。"""
+    shape = _MARKERS[i % len(_MARKERS)]
+    marker.style = shape
+    marker.size = size
+    marker.format.fill.solid()
+    marker.format.fill.fore_color.rgb = K.rgb(fill)
+    if shape == XL_MARKER_STYLE.X:
+        # 線だけの印（PowerPoint は印の線で描く）。線を系列の色（淡い色なら枠の色）にして少し太くし、
+        # 塗りも同じ色にそろえる
+        ink = _edge(c) if _pale(c, fill) else fill
+        marker.format.fill.fore_color.rgb = K.rgb(ink)
+        marker.format.line.color.rgb = K.rgb(ink)
+        marker.format.line.width = Pt(1.75)
+    elif _pale(c, fill):
+        marker.format.line.color.rgb = K.rgb(_edge(c))
+        marker.format.line.width = Pt(EDGE_PT)
+    else:
+        marker.format.line.color.rgb = K.rgb(WHITE)
+
+
 def _separator(dLbls, text):
     """データラベルの区切り（円グラフで「項目名」と「%」を改行で分ける）。"""
     old = dLbls.find(qn("c:separator"))
@@ -468,6 +522,8 @@ def chart(style, sd):
     highlight: 強調する系列の番号（円グラフと、系列が1つのグラフは項目の番号）、
     points: 右側の読み取りのポイント（任意、4個まで）、points_title: その見出し。
     強調があると、その系列（項目）だけ主色にして値を添え、ほかは淡い灰色にする。
+    淡い色（地との差が 3:1 に届かない色）の棒・扇形・折れ線の印は細い線で囲み、
+    折れ線の印の形は系列ごとに変える（EDGE_PT・_MARKERS）。
     値の軸の目盛は切りのよい間隔で 6 本まで。
     """
     s, a = style.body(sd)
@@ -582,6 +638,8 @@ def chart(style, sd):
             pt.format.fill.fore_color.rgb = K.rgb(col)
             pt.format.line.color.rgb = K.rgb(WHITE)
             pt.format.line.width = Pt(1.5)
+            # 淡い扇形は、白い区切りの代わりに枠の色の線で囲む（地との境が見えるように）
+            _outline(c, pt.format, col, else_none=False)
         # ラベルは系列に付ける（強調する扇形だけを上書きできるように）
         dl = ser.data_labels
         dl.number_format = "0%"
@@ -650,11 +708,7 @@ def chart(style, sd):
             ser.smooth = False
             ser.format.line.color.rgb = K.rgb(col)
             ser.format.line.width = Pt(3.0 if emph else 2.25)
-            ser.marker.style = XL_MARKER_STYLE.CIRCLE
-            ser.marker.size = 8 if emph else 7
-            ser.marker.format.fill.solid()
-            ser.marker.format.fill.fore_color.rgb = K.rgb(col)
-            ser.marker.format.line.color.rgb = K.rgb(WHITE)
+            _marker(c, ser.marker, i, col, 8 if emph else 7)
             if show and (single or emph):
                 _labels(ser.data_labels, style, lab_size, c["heading"] if emph else c["text"],
                         fmt, XL_LABEL_POSITION.ABOVE, bold=emph)
@@ -662,7 +716,7 @@ def chart(style, sd):
             ser.invert_if_negative = False
             ser.format.fill.solid()
             ser.format.fill.fore_color.rgb = K.rgb(col)
-            _no_line(ser.format)
+            _outline(c, ser.format, col)
             if kind == "stacked":
                 if len(cats) <= 10:
                     _labels(ser.data_labels, style, z["caption"], _on(c, col), fmt,
@@ -682,6 +736,8 @@ def chart(style, sd):
             else:
                 pt.format.fill.solid()
                 pt.format.fill.fore_color.rgb = K.rgb(strong)
+                # 淡い棒の枠（系列に付けた線）は、濃い色にした棒には付けない
+                _outline(c, pt.format, strong)
             if show:
                 _point_label(pt, style, lab_big, c["heading"], fmt,
                              XL_LABEL_POSITION.ABOVE if kind == "line"

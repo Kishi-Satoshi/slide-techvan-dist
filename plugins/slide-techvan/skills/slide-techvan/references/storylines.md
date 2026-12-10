@@ -9,7 +9,7 @@
 2. 要約（summary）… 提案の結論と、その理由（2〜4 点。内容に合わせる）。
    相手に判断してほしいこと・期限・規模（費用や期間）を冒頭で示す
 3. 背景と課題（bullets / cards）… 相手が困っていること
-4. 解決策（cards / process）… 何をするか
+4. 解決策（cards / process / swimlane）… 何をするか
 5. 案の比較（options）… 他の選択肢と比べて、なぜこの案か
 6. 効果（kpi / chart）… 数字で示す
 7. スケジュール（schedule）
@@ -24,8 +24,8 @@
 1. 表紙（cover）
 2. サマリー（summary）
 3. 調査の概要（bullets / table）… 対象・期間・方法
-4. 事実（table / chart / kpi）
-5. 分析（cards / tree / matrix）… なぜそうなっているか
+4. 事実（table / chart / kpi / waterfall）
+5. 分析（cards / tree / matrix / venn）… なぜそうなっているか
 6. 提言（cards / next-actions）
 7. 注記・出典（notes）
 8. 最終ページ（closing）
@@ -85,10 +85,17 @@
 | 推移・構成比 | chart |
 | 前後・現状とあるべき姿 | compare |
 | 複数案の評価 | options |
-| 手順・段階 | process |
+| 1 本の順番（担当の受け渡しがない） | process |
+| 担当ごとの手順と受け渡し | swimlane |
 | 原因の分解 | tree |
-| 優先順位づけ | matrix |
+| 2 つの軸での位置づけ（効果と費用で優先順位を付けるなど） | matrix |
+| 2〜3 個の集まりの重なり（どれも満たすもの） | venn |
+| 順位・土台からの積み上げ、段ごとの絞り込み | pyramid（ファネルは `"variant": "funnel"`） |
+| 始まりの合計が、増減を経て終わりの合計になる流れ | waterfall |
 | 画面・帳票・現場の様子 | figure |
 | 日程 | schedule |
 | 誰が何をするか | team / next-actions |
 | 未解決の問題と状況 | status / risks |
+
+図の型（process・swimlane・tree・matrix・venn・pyramid・waterfall）を選んだら、diagram-rules.md も読む。
+表や箇条書きで同じことが伝わるなら、図にしない（diagram-rules.md「1. 図にするかを先に決める」）。
