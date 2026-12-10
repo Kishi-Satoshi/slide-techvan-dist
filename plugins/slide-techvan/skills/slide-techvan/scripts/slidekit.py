@@ -95,14 +95,42 @@ def rgb(hex_str):
 # ---------------------------------------------------------------- 警告
 
 class Warnings:
-    """はみ出しや文字数超過の警告を集める。"""
+    """はみ出しや文字数超過の警告を集める。同じ文（何枚目かも含めて同じ）は 1 行にまとめ、
+    行の終わりに数を添える（「…文を短くしてください（3 か所）」。文が括弧で終わるときは、
+    括弧を続けずにその中に足す: 「…（目安 8 文字以内。3 か所）」）。"""
 
     def __init__(self):
         self.items = []
         self.where = ""
 
+    @property
+    def items(self):
+        return self._items
+
+    @items.setter
+    def items(self, value):
+        # 集め直すとき（build_pptx.build のはじめ）は、まとめた数も数え直す
+        self._items = value
+        self._count = {}
+
+    @staticmethod
+    def _counted(line, n):
+        """n か所分をまとめた行。"""
+        if n < 2:
+            return line
+        if line.endswith("）"):
+            return f"{line[:-1]}。{n} か所）"
+        return f"{line}（{n} か所）"
+
     def add(self, msg):
-        self.items.append(f"{self.where}{msg}")
+        line = f"{self.where}{msg}"
+        n = self._count.get(line, 0) + 1
+        self._count[line] = n
+        prev = self._counted(line, n - 1)
+        if n > 1 and prev in self._items:
+            self._items[self._items.index(prev)] = self._counted(line, n)
+        else:
+            self._items.append(line)
 
 
 WARN = Warnings()
@@ -132,26 +160,88 @@ def text_em(text, bold=False, spacing_em=0.0):
     return sum(char_em(c, bold) + spacing_em for c in text)
 
 
-def count_lines(text, width_in, size_pt, bold=False, spacing_em=0.0):
-    """幅 width_in に size_pt で流し込んだときの行数を見積もる。"""
+# 行数の見積もり（count_lines）で使う行の幅の割合。枠の幅ちょうどで数えると、行がちょうど埋まる長さの文は、
+# 游ゴシックの無い環境（LibreOffice の画像など。代わりのフォントではひらがなが全角の約 1.02〜1.03 倍の幅）で
+# 1 文字手前で折り返し、警告なしで枠からはみ出す。その分だけ狭く見る（かなの多い行でも入る割合。
+# 游ゴシックの PowerPoint ではかなも全角ちょうどなので、見積もりが少し控えめになるだけ）。
+# 「枠に収まるか」の判定（fit_size・add_text）も、型が枠の大きさを決める見積もりも、この見積もりを使う
+FIT_FILL = 0.98
+# 行の幅と比べるときに、超えたと見ない計算の誤差（文字の幅から求めた枠の幅が、ちょうどで 2 行と数えられないように）
+EPS = 1e-9
+# 行頭に置かない文字（行頭禁則）。テンプレートは禁則処理と句読点のぶら下げが有効（eaLnBrk・hangingPunct）。
+# 句読点（HANG_PUNCT）は 1 文字だけ前の行の終わりにぶら下げ、そのほかは前の 1 文字と一緒に次の行へ送る（追い出し。
+# 送る文字も行頭に置かない文字なら、さらに前の文字も送る）。
+# 見出しの折り返し（_wrap_chars。強調の帯の位置）は、どれも前の行に残す（_wrap_chars の説明）
+NO_LINE_HEAD = set("、。，．,.）)〕］]｝}〉》」』】・ー！？!?：；:;々ゝゞヽヾ％%…‥")
+HANG_PUNCT = set("、。，．")
+# 行末に置かない文字（行末禁則。開き括弧）。行の終わりに来るときは次の行へ送る
+NO_LINE_END = set("（(〔［[｛{〈《「『【“‘")
+# 小さい「っ」「ゃ」など。PowerPoint の標準の禁則では行頭に置けるので NO_LINE_HEAD には入れないが、
+# LibreOffice（画像での確認に使う）は行頭に置かず、前の 1 文字と一緒に次の行へ送る。行数ちょうどの帯に入れる文
+# （カードの見出し）は、count_lines の no_head にこれも足して数える（styles_impl の _card_title_count）
+SMALL_KANA = set("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ")
+
+
+def _units(para):
+    """折り返しの単位に分ける。半角の空白以外の連続（英単語・数字・URL など）はひとかたまり、そのほかは 1 文字ずつ
+    （テンプレートは半角の語を途中で切らない設定。latinLnBrk）。"""
+    units, i = [], 0
+    while i < len(para):
+        j = i + 1
+        if para[i].isascii() and not para[i].isspace():
+            while j < len(para) and para[j].isascii() and not para[j].isspace():
+                j += 1
+        units.append(para[i:j])
+        i = j
+    return units
+
+
+def count_lines(text, width_in, size_pt, bold=False, spacing_em=0.0, no_head=NO_LINE_HEAD):
+    """幅 width_in に size_pt で流し込んだときの行数を見積もる。PowerPoint の折り返しに合わせて、
+    行の幅は FIT_FILL 倍に見る。行頭に来る「、」「。」は前の行の終わりにぶら下げる（1 行多く数えない。
+    ぶら下げるのは 1 文字だけ。「。。」と続くと、2 つ目は前の 1 文字・1 つ目と一緒に次の行へ送る）。
+    そのほかの行頭に置かない文字（no_head。ふつうは NO_LINE_HEAD）は前の 1 文字と一緒に（その文字も行頭に置かない
+    文字なら、さらに前の文字も）、行末に置かない開き括弧（NO_LINE_END）はその文字だけ、次の行へ送る。
+    半角の英数の連続（英単語・数字）は途中で切らない（1 行より長い語だけ文字で切る）。行の幅ちょうどの文は入ると数える（計算の誤差 EPS は超えたと見ない）。"""
     if width_in <= 0:
         return 999
-    width_em = width_in * 72.0 / size_pt
+    width_em = width_in * 72.0 / size_pt * FIT_FILL + EPS
     lines = 0
     for para in text.split("\n"):
-        if not para:
-            lines += 1
-            continue
-        cur = 0.0
-        n = 1
-        for ch in para:
-            w = char_em(ch, bold) + spacing_em
-            if cur + w > width_em and cur > 0:
-                # 行頭禁則（句読点・閉じ括弧は前の行に残す）は無視して単純に折り返す
+        n, line, cur = 1, [], 0.0      # line: いまの行の [(単位, 幅)]
+        hung = False                   # 行の終わりに句読点を 1 つぶら下げたか
+        for u in _units(para):
+            uw = sum(char_em(ch, bold) + spacing_em for ch in u)
+            if line and cur + uw > width_em:
+                if u in HANG_PUNCT and not hung:
+                    line.append((u, uw))      # ぶら下げ（行の幅を超えてよい。1 文字だけ）
+                    cur += uw
+                    hung = True
+                    continue
                 n += 1
-                cur = w
-            else:
-                cur += w
+                # 追い出し・行末禁則: 次の行の頭が行頭に置かない文字か、前の行の終わりが開き括弧のあいだは、
+                # 前の行の最後の単位も次の行へ送る（「X。」」の「」」が溢れたら「。」と X も、
+                # ぶら下げた句読点の後ろなら、その前の 1 文字も）。送れる所が無い（行頭に置かない文字だけが
+                # 続く）ときは、溢れた所で切る
+                k = len(line)
+                while k > 0 and ((line[k][0] if k < len(line) else u)[0] in no_head
+                                 or line[k - 1][0][-1] in NO_LINE_END):
+                    k -= 1
+                line = line[k:] if k else []
+                cur = sum(w for _, w in line)
+            hung = False
+            if len(u) > 1 and uw > width_em:
+                # 1 行より長い語だけは、文字で切る
+                for ch in u:
+                    cw = char_em(ch, bold) + spacing_em
+                    if line and cur + cw > width_em:
+                        n += 1
+                        line, cur = [], 0.0
+                    line.append((ch, cw))
+                    cur += cw
+                continue
+            line.append((u, uw))
+            cur += uw
         lines += n
     return lines
 
@@ -162,11 +252,14 @@ def text_height(text, width_in, size_pt, bold=False, line_spacing=1.0, spacing_e
 
 
 def fit_size(text, width_in, height_in, max_pt, min_pt, bold=False, line_spacing=1.0,
-             spacing_em=0.0, label=""):
-    """箱に収まる最大の文字サイズを返す。最小でも収まらなければ警告する。"""
+             spacing_em=0.0, label="", spacing_pt=0.0):
+    """箱に収まる最大の文字サイズを返す。最小でも収まらなければ警告する。
+    spacing_pt は字間（pt。書くときの spc と同じ値）。字間は文字を縮めても変わらないので、
+    試す大きさごとに文字の大きさに対する割合（spacing_pt / 大きさ）に直して数える。"""
     size = max_pt
     while size >= min_pt:
-        if text_height(text, width_in, size, bold, line_spacing, spacing_em) <= height_in:
+        sp = spacing_em + (spacing_pt / size if spacing_pt else 0.0)
+        if text_height(text, width_in, size, bold, line_spacing, sp) <= height_in:
             return size
         size -= 0.5
     WARN.add(f"文字が多すぎて枠に収まりません（{label or text[:16]}…）。文を短くしてください")
@@ -401,9 +494,11 @@ def add_text(shapes, x, y, w, h, text, size=14, color="000000", bold=False, alig
     """
     paras = [as_text(t) for t in text] if isinstance(text, list) else as_text(text).split("\n")
     raw = "\n".join(plain(t) for t in paras)
+    gx = 0.0
     if shape is not None:
-        # 既存の図形の中に書くときは、その図形の大きさで判定する
-        w = shape.width / 914400
+        # 既存の図形の中に書くときは、その図形の大きさで判定する（角丸の四角形は、形が決める文字の枠の幅）
+        gx = round_inset(shape)
+        w = shape.width / 914400 - 2 * gx
         h = shape.height / 914400
     inner_w = w - 2 * margin - (0.22 if bullet else 0)
     inner_h = h - 2 * margin
@@ -411,10 +506,13 @@ def add_text(shapes, x, y, w, h, text, size=14, color="000000", bold=False, alig
     size = max(size, floor)
     if fit_min is not None:
         fit_min = min(size, max(fit_min, floor))
+    # 段落の間（para_space。pt）も高さに数える（数えないと、箇条書きが段落の間の分だけはみ出しても警告が出ない）
+    gaps = para_space * (len(paras) - 1) / 72.0 if para_space else 0.0
     if fit_min is not None:
-        size = fit_size(raw, inner_w, inner_h, size, fit_min, bold, line_spacing,
-                        (spacing / size) if spacing else 0.0, label)
-    elif text_height(raw, inner_w, size, bold, line_spacing) > inner_h + 0.02 and label:
+        size = fit_size(raw, inner_w, inner_h - gaps, size, fit_min, bold, line_spacing,
+                        label=label, spacing_pt=spacing or 0.0)
+    elif text_height(raw, inner_w, size, bold, line_spacing,
+                     (spacing / size) if spacing else 0.0) + gaps > inner_h + 0.02 and label:
         WARN.add(f"「{label}」が枠からはみ出す可能性があります")
     if shape is None:
         shape = shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
@@ -438,10 +536,28 @@ def add_text(shapes, x, y, w, h, text, size=14, color="000000", bold=False, alig
                    latin=latin, spacing=spacing, italic=italic, tidy=tidy)
     if bands and not bullet:
         # 見出しまわりの強調は、後ろの図形の帯（emphasis_bands）
-        emphasis_bands(shapes, "\n".join(paras), shape.left / 914400 + margin,
+        emphasis_bands(shapes, "\n".join(paras), shape.left / 914400 + gx + margin,
                        shape.top / 914400 + margin, inner_w, inner_h, size, bold, align, anchor,
                        emph_color, line_spacing, tidy=tidy)
     return shape
+
+
+# 角丸の四角形（roundRect・round2SameRect）の中の文字の枠は、角の丸みの半径の 1 - √2/2（約 0.29）倍だけ
+# 左右の内側にある（PowerPoint の形の定義。LibreOffice も同じ）。図形の中に書く文字は、その幅で折り返す
+ROUND_TEXT_INSET = 1 - 2 ** 0.5 / 2
+
+
+def round_inset(shape):
+    """角丸の四角形の中の文字の枠が、図形の左右の端からそれぞれ内側に寄る幅（インチ）。そのほかの形は 0。
+    上下にも寄るが、図形の中に書くのは上下の中央にそろえる 1〜2 行のラベルや帯なので、高さの判定には入れない
+    （入れると、高さちょうどのラベル（pill）が 1 行も入らないと判定される）。"""
+    geom = shape._element.spPr.find(qn("a:prstGeom"))
+    prst = geom.get("prst") if geom is not None else ""
+    if prst not in ("roundRect", "round2SameRect"):
+        return 0.0
+    adj = list(shape.adjustments)
+    ratio = max(adj[:2] if prst == "round2SameRect" else adj[:1], default=0.0)
+    return max(0.0, min(0.5, ratio)) * min(shape.width, shape.height) / 914400 * ROUND_TEXT_INSET
 
 
 def _set_bullet(p, char, color, size):
@@ -474,7 +590,7 @@ def fill_placeholder(ph, text, size, color, bold=True, align="l", anchor=None, f
         fit_min = min(size, max(fit_min, floor))
     if fit_min is not None:
         size = fit_size(raw, w - 0.2, h - 0.1, size, fit_min, bold, line_spacing, 0.0,
-                        label or raw[:16])
+                        label or raw[:16], spacing_pt=spacing or 0.0)
     tf = ph.text_frame
     tf.clear()
     if anchor:
@@ -495,26 +611,88 @@ def fill_placeholder(ph, text, size, color, bold=True, align="l", anchor=None, f
 
 
 # 見出しの強調の帯（図形）: 強調語の後ろに置く長方形。高さは文字の 0.36 倍、上端は行の縦の中心のすぐ上（0.02 倍上）
-# （文字の下半分に重なる。游ゴシックの PowerPoint の画面で確かめた値）。行の折り返しは文字幅の見積もり（char_em）でたどるので、2 行の見出しにも付く。
+# （文字の下半分に重なる。游ゴシックの PowerPoint の画面で確かめた値）。行の折り返しは heading_lines と同じ計算でたどるので、2 行の見出しにも付く。
 BAND_H = 0.36
 BAND_TOP = -0.02
 BAND_PAD = 0.06       # 左右に広げる幅（文字の大きさに対する割合）
 
+# 見出し・リード文・表紙の折り返しで使う幅の割合。文字幅の見積もり（char_em）の誤差の分だけ狭く見て、
+# 枠の行数の判定（heading_line_count）と帯の位置（emphasis_bands）で同じ値を使う（1 行と判定した見出しは帯も 1 行に置く）
+HEAD_FILL = 0.97
+
 
 def _wrap_chars(chars, width_em, bold):
-    """[(文字, 強調か)] を width_em で折り返し、行のリストにする（文字幅は char_em の見積もり）。"""
+    """[(文字, 強調か)] を width_em で折り返し、行のリストにする（文字幅は char_em の見積もり）。
+    PowerPoint の折り返しに合わせて、半角英数の連続（英単語・数字・URL など）は途中で切らずに次の行へ送り
+    （1 語が 1 行より長いときだけ文字で切る）、行頭に来てはいけない文字（NO_LINE_HEAD）は前の行に残す。
+    行の終わりの空白は行に含めない。
+    行頭に来てはいけない文字の扱いは count_lines（前の 1 文字と一緒に次の行へ送る）と違う。見出しは行の幅の HEAD_FILL 倍
+    （3% 狭く）で折り返しているので、はみ出した 1 文字は本当の行の幅に入っていることがある。count_lines と同じく送ると、
+    描くと 1 行に入る見出し（表紙の「…」で囲んだ 20 文字の見出しなど）で、帯だけが 2 行に置かれる。
+    枠の行数（heading_line_count）は count_lines との多い方なので、どちらの決まりでも枠は低くならない。"""
+    # 折り返しの単位: 半角の空白以外の連続はひとかたまり、そのほかは 1 文字ずつ
+    units, i = [], 0
+    while i < len(chars):
+        j = i + 1
+        if chars[i][0].isascii() and not chars[i][0].isspace():
+            while j < len(chars) and chars[j][0].isascii() and not chars[j][0].isspace():
+                j += 1
+        units.append(chars[i:j])
+        i = j
     lines, cur, w = [], [], 0.0
-    for ch, e in chars:
-        cw = char_em(ch, bold)
-        if cur and w + cw > width_em:
+    for u in units:
+        uw = sum(char_em(ch, bold) for ch, _ in u)
+        if cur and w + uw > width_em and not all(ch in NO_LINE_HEAD for ch, _ in u):
+            while cur and cur[-1][0] == " ":
+                cur.pop()
             lines.append(cur)
             cur, w = [], 0.0
-            if ch == " ":
+            if u[0][0] == " ":
                 continue
-        cur.append((ch, e))
-        w += cw
+        if len(u) > 1 and uw > width_em:
+            # 1 行より長い語だけは、文字で切る
+            for ch, e in u:
+                cw = char_em(ch, bold)
+                if cur and w + cw > width_em:
+                    lines.append(cur)
+                    cur, w = [], 0.0
+                cur.append((ch, e))
+                w += cw
+            continue
+        cur += u
+        w += uw
+    while cur and cur[-1][0] == " ":
+        cur.pop()
     lines.append(cur)
     return lines
+
+
+def _heading_wrap(text, width_in, size_pt, bold=False, tidy=True):
+    """見出し・リード文・表紙の文（'**強調**' を含んでよい）を、表示するときと同じ形（tidy_ja）にして
+    幅 width_in の HEAD_FILL 倍で折り返し、行ごとの [(文字, 強調か)] にする。改行（\\n）はそこで切る。"""
+    text = as_text(text)
+    if tidy:
+        text = tidy_ja(text)
+    width_em = width_in * 72.0 / size_pt * HEAD_FILL
+    lines = []
+    for para in text.split("\n"):
+        chars = [(ch, e) for chunk, e in split_emphasis(para) for ch in chunk]
+        lines += _wrap_chars(chars, width_em, bold)
+    return lines
+
+
+def heading_lines(text, width_in, size_pt, bold=False):
+    """見出し・リード文・表紙の文を幅 width_in に size_pt で書いたときの、行のリスト（強調の印 ** は除く）。
+    強調の帯（emphasis_bands）と同じ折り返し。"""
+    return ["".join(ch for ch, _ in ln) for ln in _heading_wrap(text, width_in, size_pt, bold)]
+
+
+def heading_line_count(text, width_in, size_pt, bold=False):
+    """見出し・リード文・表紙の枠を何行分の高さにするか。帯の折り返し（heading_lines）と、
+    描くときの「枠に収まるか」の判定（fit_size。count_lines で数える）の多い方にする
+    （1 行と判定した文は、帯も 1 行に置き、描くときにも 1 行で収まると判定される）。"""
+    return max(len(heading_lines(text, width_in, size_pt, bold)),
+               count_lines(plain(text), width_in, size_pt, bold))
 
 
 def emphasis_bands(shapes, text, x, y, w, h, size, bold, align, anchor, color, line_spacing=1.0,
@@ -526,15 +704,9 @@ def emphasis_bands(shapes, text, x, y, w, h, size, bold, align, anchor, color, l
     if ec != EMPH_BAND[0].lstrip("#").upper():
         return
     band = EMPH_BAND[1]
-    text = as_text(text)
-    if tidy:
-        text = tidy_ja(text)
     em = size / 72.0
     line_h = em * LINE_HEIGHT * line_spacing
-    lines = []
-    for para in text.split("\n"):
-        chars = [(ch, e) for chunk, e in split_emphasis(para) for ch in chunk]
-        lines += _wrap_chars(chars, w / em * 0.98, bold)
+    lines = _heading_wrap(text, w, size, bold, tidy)
     if not any(e for ln in lines for _, e in ln):
         return
     block = len(lines) * line_h

@@ -60,12 +60,21 @@ def _fit_count(h, gap, min_row):
     return max(1, int((h + gap) / (min_row + gap) + 1e-6))
 
 
-def _limit(items, lo, hi, fit, what):
-    """個数を確かめる。fit 個を超える分は表示しない（警告は1つにまとめる）。"""
+def _limit(items, lo, hi, fit, what, sd=None):
+    """個数を確かめる。fit 個を超える分は表示しない（警告は1つにまとめる）。
+
+    個数が lo〜hi に入っているのに場所が足りずに省いたときは、個数の範囲ではなく、場所が足りないことを伝える
+    （案内は、ページにある lead・callout・note だけを挙げる）。"""
     n = len(items)
     if n > fit:
-        K.WARN.add(f"{what}は {lo}〜{hi} 個にしてください（いまは {n} 個。"
-                   f"{fit + 1} 個目以降は表示していません）")
+        if lo <= n <= hi:
+            extra = [k for k in ("lead", "callout", "note") if (sd or {}).get(k)]
+            how = f"{'・'.join(extra)} を減らすか、" if extra else ""
+            K.WARN.add(f"{what}が枠に収まらないので、{fit + 1} 個目以降は表示していません。"
+                       f"{how}2 枚に分けてください")
+        else:
+            K.WARN.add(f"{what}は {lo}〜{hi} 個にしてください（いまは {n} 個。"
+                       f"{fit + 1} 個目以降は表示していません）")
         return items[:fit]
     check_count(items, lo, hi, what)
     return items
@@ -125,14 +134,19 @@ def _person(style, s, x, y, d, fill):
 
 @contextmanager
 def _same_header(style, items, w):
-    """横に並ぶカードの見出し帯の高さを、一番高いものにそろえる（本文の書き出しをそろえる）。
+    """横に並ぶカードの見出しの大きさと見出し帯の高さをそろえる（見出しの大きさと本文の書き出しをそろえる）。
 
-    style.card は style.card_header_h で帯の高さを決めるので、この間だけ同じ値を返させる。"""
-    hh = max(style.card_header_h(it, w) for it in items)
-    style.card_header_h = lambda item, width, large=False: hh
+    見出しは、どの見出しも 2 行までに入る大きさ（style.card_title_size）に、帯は一番高いものにそろえる。
+    style.card は style.card_title_size と style.card_header_h で見出しの大きさと帯の高さを決めるので、
+    この間だけ同じ値を返させる。"""
+    ts = style.card_title_size(items, w)
+    hh = max(style.card_header_h(it, w, size=ts) for it in items)
+    style.card_title_size = lambda row, width, large=False: ts
+    style.card_header_h = lambda item, width, large=False, size=None: hh
     try:
         yield hh
     finally:
+        del style.card_title_size
         del style.card_header_h
 
 
@@ -141,33 +155,42 @@ def _content_fits(it, inner, size):
     body = K.plain(it.get("body", ""))
     points = it.get("points") or []
     bh = K.text_height(body, inner.w, size, line_spacing=1.08) if body else 0.0
-    ph = (K.text_height("\n".join(K.plain(p) for p in points), inner.w - 0.22, size - 0.5)
-          if points else 0.0)
+    # 箇条書きは本文より 0.5pt 小さく書くが、下限（K.floor_pt）より小さくはならない
+    ps = max(size - 0.5, K.floor_pt("根拠の箇条書き"))
+    # 段落の間（para_space=2pt）も数える（描くときの「収まりません」の判定と同じ）
+    ph = (K.text_height("\n".join(K.plain(p) for p in points), inner.w - 0.22, ps)
+          + 2 * (len(points) - 1) / 72 if points else 0.0)
     if body and points:
-        return bh <= inner.h * 0.6 and ph <= inner.h - bh - 0.18
+        # 本文の箱は箇条書きの分（ph + 0.02）と間（0.06）を残した残りまで使える（_card_content と同じ組み方）
+        return bh <= inner.h - (ph + 0.02) - 0.06
     return bh <= inner.h and ph <= inner.h
 
 
 def _card_content(style, s, inner, it, size):
-    """カードの中身（body と points）。renderers.cards と同じ組み方で、文字の大きさは size に固定する。"""
+    """カードの中身（body と points）。renderers.cards と同じ組み方で、文字の大きさは size に固定する。
+    本文の箱は、箇条書きに要る高さを残した残りまで使う（両方は入らないときだけ、本文に内側の 6 割を残す）。"""
     c = style.c
     body = it.get("body", "")
     points = it.get("points") or []
+    # 箇条書きは本文より 0.5pt 小さく書くが、下限（K.floor_pt）より小さくはならない（_content_fits と同じ）
+    ps = max(size - 0.5, K.floor_pt("根拠の箇条書き"))
     if body and points:
-        body_h = min(inner.h * 0.6,
-                     K.text_height(K.plain(body), inner.w, size, line_spacing=1.08) + 0.12)
+        body_need = K.text_height(K.plain(body), inner.w, size, line_spacing=1.08)
+        pts_h = (K.text_height("\n".join(K.plain(p) for p in points), inner.w - 0.22, ps)
+                 + 2 * (len(points) - 1) / 72 + 0.02)
+        body_h = min(body_need + 0.12, max(inner.h - pts_h - 0.06, min(inner.h * 0.6, body_need)))
         style.text(s, inner.x, inner.y, inner.w, body_h, body, size, c["text"], anchor="t",
                    fit_min=size, label="根拠の本文", line_spacing=1.08)
         py = inner.y + body_h + 0.06
-        style.text(s, inner.x, py, inner.w, inner.bottom - py, points, size - 0.5, c["text"],
-                   anchor="t", fit_min=size - 0.5, label="根拠の箇条書き", bullet="・",
+        style.text(s, inner.x, py, inner.w, inner.bottom - py, points, ps, c["text"],
+                   anchor="t", fit_min=ps, label="根拠の箇条書き", bullet="・",
                    bullet_color=c["primary"], para_space=2)
     elif body:
         style.text(s, inner.x, inner.y, inner.w, inner.h, body, size, c["text"], anchor="t",
                    fit_min=size, label="根拠の本文", line_spacing=1.08)
     elif points:
-        style.text(s, inner.x, inner.y, inner.w, inner.h, points, size - 0.5, c["text"],
-                   anchor="t", fit_min=size - 0.5, label="根拠の箇条書き", bullet="・",
+        style.text(s, inner.x, inner.y, inner.w, inner.h, points, ps, c["text"],
+                   anchor="t", fit_min=ps, label="根拠の箇条書き", bullet="・",
                    bullet_color=c["primary"], para_space=2)
 
 
@@ -184,7 +207,7 @@ def agenda(style, sd):
     gap = 0.2 if len(items) <= 4 else 0.14
     if items and (a.h - gap * (len(items) - 1)) / len(items) < 0.62:
         gap = 0.08
-    items = _limit(items, 2, 6, _fit_count(a.h, gap, 0.52), "目次の項目")
+    items = _limit(items, 2, 6, _fit_count(a.h, gap, 0.52), "目次の項目", sd)
     if not items:
         return
     n = len(items)
@@ -223,9 +246,14 @@ def agenda(style, sd):
         style.plain_card(s, Area(a.x, y, a.w, row_h), highlight=is_cur)
         # 番号は濃い丸。今の章を示すときは、ほかの章の番号を控えめにする
         style.marker(s, a.x + pad, y + (row_h - d) / 2, f"{i + 1:02d}", mk, solid=not dim, muted=dim)
-        style.text(s, tx, y + 0.04, tw, row_h - 0.08, it.get("title", ""), title_size,
+        # 行が低くて 1 行に縮めて入れるときも、幅に 3% の余裕を残す大きさにする（ちょうどの幅で選ぶと、
+        # PowerPoint や LibreOffice の文字の幅しだいで 2 行目に折れ、行の枠からはみ出す）。下限（12pt）は変えない
+        ts = title_size
+        while ts > 12 and K.text_height(K.plain(it.get("title", "")), tw * 0.97, ts, True) > row_h - 0.08:
+            ts -= 0.5
+        style.text(s, tx, y + 0.04, tw, row_h - 0.08, it.get("title", ""), ts,
                    c["text_muted"] if dim else c["heading"], bold=True, anchor="m",
-                   fit_min=min(12, title_size), label="目次の項目")
+                   fit_min=min(12, ts), label="目次の項目")
         if it.get("desc"):
             K.max_chars_warn(it["desc"], 40, "目次の補足")
             lx = tx + tw + 0.2
@@ -242,6 +270,9 @@ def agenda(style, sd):
 # ====================================================================== 注記・出典
 
 _MARK_W = 0.55                        # 注記の番号（※1・[1]）の幅
+# 注記・出典 1 個の目安の文字数（notes と sources の多い方の個数ごと。ここに無い 9 個以上は 25 文字）。
+# lead・callout・note なしで、分け方によらず入る数の 9 割（5〜6 個・7〜8 個は多い方の数に合わせる。slide-types.md の notes）
+_NOTE_CHARS = {0: 200, 1: 200, 2: 200, 3: 125, 4: 100, 5: 50, 6: 50, 7: 35, 8: 35}
 _PAD, _TOP, _BOTTOM = 0.3, 0.22, 0.24  # 箱の内側の余白（左右・上・下）
 _HEAD = 0.52                          # 箱の小見出しと、その下の間隔
 
@@ -264,8 +295,9 @@ _TOKEN = re.compile(r"[!-~]+|.")   # 半角の連続（URL・英単語）はひ�
 
 def _note_lines(text, w, size):
     """注記の行数の見積もり。URL や英単語（半角の連続）は途中で折り返さないものとして数える
-    （K.count_lines は1文字ずつ折り返すので、URL の多い出典では行数を少なく見積もってしまう）。"""
-    width = w * 72 / size
+    （K.count_lines も同じだが、注記は URL や英語の出典が多いので、語を少し広めに見る）。
+    行の幅は K.count_lines と同じく K.FIT_FILL 倍に見る（描くときの判定と同じ余裕）。"""
+    width = w * 72 / size * K.FIT_FILL
     lines = 0
     for para in text.split("\n"):
         n, cur = 1, 0.0
@@ -305,18 +337,19 @@ def _col_h(col, size, gap, box_gap):
 
 
 def _note_fit(cols, h, top, box_gap):
-    """高さ h に収まる文字の大きさと項目の間隔を探す（top から 9pt まで。最後は間隔も詰める）。
+    """高さ h に収まる文字の大きさと項目の間隔を探す（top から文字の下限まで。最後は間隔も詰める）。
 
     戻り値: (文字の大きさ, 間隔, 収まるか, 一番高い列の高さ)。"""
+    low = K.floor_pt("注記")   # 注記・出典の文字の下限（これより小さくしない）
     size = top
-    while size >= 9:
+    while size >= low:
         for gap in (0.24, 0.2, 0.17, 0.14):
             used = max(_col_h(col, size, gap, box_gap) for col in cols)
             if used <= h:
                 return size, gap, True, used
         size -= 0.5
-    used = max(_col_h(col, 9.0, 0.08, box_gap) for col in cols)
-    return 9.0, 0.08, used <= h, used
+    used = max(_col_h(col, low, 0.08, box_gap) for col in cols)
+    return low, 0.08, used <= h, used
 
 
 def _note_lines_total(col, size):
@@ -373,8 +406,12 @@ def notes(style, sd):
     if len(notes_) + len(sources) > 12:
         K.WARN.add(f"注記と出典が合わせて {len(notes_) + len(sources)} 個あります"
                    "（12 個以内を推奨。2枚に分けてください）")
+    # 1 個の目安は、多い方の個数で決まる（片方に多く書くと、その枠が縦に長くなる）
+    limit = _NOTE_CHARS.get(max(len(notes_), len(sources)), 25)
     for t in notes_:
-        K.max_chars_warn(t, 120, "注記")
+        K.max_chars_warn(t, limit, "注記")
+    for t in sources:
+        K.max_chars_warn(t, limit, "出典")
     top = _pt(style, "body")
     head_pt = _pt(style, "item_head")
     g = style.gutter()
@@ -403,9 +440,8 @@ def notes(style, sd):
         blk = blk_n if notes_ else blk_s
         fit = _note_fit([[(blk[1], a.w)]], a.h, top, g)
         layout = [[(a.x, a.w, blk)]]
+    # 文字の下限でも収まらないときは縮めない（入らない項目は _note_list が省いて警告する）
     size, gap, ok, _ = fit
-    if ok and size < 10:
-        K.WARN.add(f"注記・出典が多いため文字を {size:g}pt まで小さくしました。項目を減らすか、2枚に分けてください")
     # 左右に並べるときは、2つの箱を同じ高さにそろえる
     same_h = (min(a.h, max(_box_h(col[0][2][1], col[0][1], size, gap) for col in layout))
               if len(layout) > 1 else None)
@@ -427,6 +463,13 @@ def notes(style, sd):
 
 
 # ====================================================================== 要約（summary）
+
+# 根拠の本文の目安の文字数（根拠の数ごと。ここに無い 4 つ以上は 45 文字）。lead・callout・note なし、ページの見出しが
+# 1 行で、根拠の見出しが目安（_SUMMARY_HEAD）までのどの長さでも入る数の 9 割（slide-types.md の summary）
+_SUMMARY_BODY = {1: 110, 2: 110, 3: 70}
+# 根拠の見出し（カードで並べるとき）の目安の文字数（根拠の数ごと。ここに無い 4 つ以上は 12 文字）
+_SUMMARY_HEAD = {1: 24, 2: 24, 3: 20}
+
 
 def _conclusion(text, w, top, low):
     """結論の文字の大きさ（2行に収まるまで top から low まで縮める）と、結論の面の高さ。"""
@@ -478,10 +521,18 @@ def summary(style, sd):
         draw_conclusion(a.y, csize, min(a.h, ch))
         return
     space = g if conclusion else 0.0
-    for it in points:
-        K.max_chars_warn(it.get("heading", ""), 24, "根拠の見出し")
     n = len(points)
-    if not any(it.get("body") or it["points"] for it in points):
+    as_cards = any(it.get("body") or it["points"] for it in points)
+    # 見出しの目安は、カードの見出しが 20pt の 2 行に入る数（3 つ 20・4 つ 12 文字）。
+    # それより長いと、2 行に入る大きさまで縮む（style.card_title_size。4 つでは 21 文字以上は 12pt でも入らない。
+    # slide-types.md の summary）
+    head_limit = _SUMMARY_HEAD.get(n, 12) if as_cards else 24
+    for it in points:
+        # カードでは、見出しの前に同じ帯に書く label も数える（style.card_title。一覧では label は書かない）
+        title = style.card_title(it) if as_cards else it.get("heading", "")
+        K.max_chars_warn(title, head_limit, "根拠の見出し" if title == it.get("heading", "") else
+                         "根拠の見出し（label を含む）")
+    if not as_cards:
         _summary_list(style, s, a, points, ch + space,
                       (lambda y: draw_conclusion(y, csize, ch)) if conclusion else None)
         return
@@ -490,18 +541,19 @@ def summary(style, sd):
     size = style.size("card_body", _pt(style, "body"))
     for it in points:
         if it.get("body"):
-            K.max_chars_warn(it["body"], {1: 120, 2: 120, 3: 75}.get(n, 50), "根拠の本文")
+            K.max_chars_warn(it["body"], _SUMMARY_BODY.get(n, 45), "根拠の本文")
+    body_low = K.floor_pt("根拠の本文")   # 根拠の本文と箇条書きは、この大きさより小さくしない
     with _same_header(style, points, w):
         def need(sz):
             return max(card_needed_height(style, it, w, sz) for it in points)
         avail = a.h - ch - space
-        while need(size) > avail and size > low:
+        while need(size) > avail and size > max(low, body_low):
             size -= 0.5
         if need(size) > avail and conclusion:
             # それでも入らなければ結論を1段小さくして、カードの場所を空ける
             csize, ch = _conclusion(conclusion, tw, head, low)
             avail = a.h - ch - space
-        while need(size) > avail and size > 10:
+        while need(size) > avail and size > body_low:
             size -= 0.5
         # カードは中身に合わせた高さにし、結論のすぐ下に置く（余りは下に残す）
         card_h = min(avail, need(size))
@@ -511,12 +563,15 @@ def summary(style, sd):
         y += ch + space
         inners = [style.card(s, Area(a.x + i * (w + g), y, w, card_h), it, i)
                   for i, it in enumerate(points)]
-    # 本文の大きさは全カードでそろえる（一番窮屈なカードに合わせる）
-    while size > 9.5 and not all(_content_fits(it, box, size) for it, box in zip(points, inners)):
+    # 本文の大きさは全カードでそろえる（一番窮屈なカードに合わせる。下限より小さくはしない）
+    def fits(sz):
+        return all(_content_fits(it, box, sz) for it, box in zip(points, inners))
+    while size > body_low and not fits(size):
         size -= 0.5
-    if size < 10.5:
-        K.WARN.add(f"根拠のカードの文字を {size:g}pt まで小さくしました。本文を短くするか、"
-                   "lead・callout・note を減らしてください")
+    if not fits(size):
+        # 案内は、ページにあるものだけを挙げる（lead・callout・note が無いページでは「減らす」と言わない）
+        extra = "か lead・callout・note " if any(sd.get(k) for k in ("lead", "callout", "note")) else ""
+        K.WARN.add(f"根拠のカードが枠に収まりません。本文や箇条書きを短くするか、根拠{extra}を減らしてください")
     for it, box in zip(points, inners):
         _card_content(style, s, box, it, size)
 
@@ -559,7 +614,7 @@ def next_actions(style, sd):
     cap = _pt(style, "caption")
     head_h = max(0.3, cap * K.LINE_HEIGHT / 72 + 0.08)
     gap = 0.14 if len(items) >= 5 else 0.2
-    items = _limit(items, 1, 6, _fit_count(a.h - head_h - 0.08, gap, 0.42), "次のアクション")
+    items = _limit(items, 1, 6, _fit_count(a.h - head_h - 0.08, gap, 0.42), "次のアクション", sd)
     if not items:
         return
     n = len(items)
@@ -605,26 +660,28 @@ def next_actions(style, sd):
     row_h = min(max(pref, need(asz, nsz)), max_row)
     # 行が低いときは、補足を2行目に置かずアクションの後ろに続ける
     inline = has_note and row_h < 0.62
+    # 縮めるのは文字の下限（K.floor_pt）まで
+    alow, nlow = K.floor_pt("アクション"), K.floor_pt("アクションの補足")
     if inline:
-        asz = min(asz, int((row_h - 0.14) * 72 / K.LINE_HEIGHT * 2) / 2)
-        nsz = min(nsz, asz - 2)
+        asz = max(alow, min(asz, int((row_h - 0.14) * 72 / K.LINE_HEIGHT * 2) / 2))
+        nsz = max(nlow, min(nsz, asz - 2))
         # 1行に収まるかは少し余裕を見て判定する（見積もりより実際の文字幅が広いことがある）
-        while asz > 11 and any(
+        while asz > alow and any(
                 (K.text_em(K.plain(it.get("action", "")), True) * asz
                  + K.text_em("　" + K.plain(it.get("note", ""))) * nsz) / 72 > aw * 0.93
                 for it in items):
             asz -= 0.5
-            nsz = max(9.0, nsz - 0.5)
+            nsz = max(nlow, nsz - 0.5)
     else:
-        while need(asz, nsz) > row_h + 0.1 and (asz > 11 or nsz > 9):
-            asz = max(11.0, asz - 0.5)
-            nsz = max(9.0, nsz - 0.5)
+        while need(asz, nsz) > row_h + 0.1 and (asz > alow or nsz > nlow):
+            asz = max(alow, asz - 0.5)
+            nsz = max(nlow, nsz - 0.5)
     ph = min(max(0.34, cap * K.LINE_HEIGHT / 72 + 0.14), row_h - 0.1)   # ラベルの文字が縮まない高さ
     due_pt = min(asz, int((row_h - 0.1) * 72 / K.LINE_HEIGHT * 2) / 2)
     if has_due:
         # 期限は1行で読めるように、一番長い期限が列に収まる大きさにする
         due_pt = min(due_pt, int((due_w - 0.3) * 72 / max(K.text_em(t, True) for t in dues) * 2) / 2)
-    due_pt = max(11.0, due_pt)
+    due_pt = max(K.floor_pt("期限"), due_pt)
     inset = max(0.14, row_h * 0.22)
     y = a.y
     style.text(s, ax, y, aw, head_h, "アクション", cap, muted, bold=True, anchor="m")
@@ -635,6 +692,7 @@ def next_actions(style, sd):
         style.text(s, due_x, y, due_w, head_h, "期限", cap, muted, bold=True, align="c",
                    anchor="m")
     y += head_h + 0.08
+    note_over = False   # 補足が枠に入らない行があったか（警告は 1 枚に 1 行にまとめる）
     for i, it in enumerate(items):
         K.max_chars_warn(it.get("action", ""), 30, "アクション")
         style.plain_card(s, Area(a.x, y, a.w, row_h))
@@ -650,7 +708,7 @@ def next_actions(style, sd):
             wide = (K.text_em(K.plain(it.get("action", "")), True) * asz
                     + K.text_em("　" + K.plain(note)) * nsz) / 72
             if wide > aw * (2 if row_h >= 2 * asz * K.LINE_HEIGHT / 72 + 0.08 else 1):
-                K.WARN.add("「アクションの補足」が枠からはみ出す可能性があります。補足を短くしてください")
+                note_over = True
         elif note:
             ah, nh = block(it, asz, nsz)
             by = y + (row_h - ah - nh - 0.05) / 2
@@ -674,9 +732,19 @@ def next_actions(style, sd):
                        c["emph"], bold=True, align="c", anchor="m",
                        latin=style.font("number_latin"), fit_min=min(11.0, due_pt), label="期限")
         y += row_h + gap
+    if note_over:
+        if has_owner and owner_w > 1.6 + 1e-6:
+            # 担当の名前が長いと担当の列が広がり、アクションの幅が狭くなる
+            K.WARN.add("アクションの補足が枠に収まりません。担当の名前か補足を短くするか、アクションを減らしてください")
+        else:
+            K.WARN.add("アクションの補足が枠に収まりません。補足を短くするか、アクションを減らしてください")
 
 
 # ====================================================================== 声・引用
+
+# 引用 1 個の目安の文字数（引用の数ごと）
+_QUOTE_CHARS = {1: 330, 2: 150, 3: 85}
+
 
 @register("quote")
 def quote(style, sd):
@@ -697,9 +765,10 @@ def quote(style, sd):
     n = len(quotes)
     g = style.gutter()
     w = (a.w - g * (n - 1)) / n
-    limit = {1: 120, 2: 90, 3: 70}[n]
+    # 目安は、lead・callout・note なしで入る数の 9 割（slide-types.md の quote）
+    limit = _QUOTE_CHARS[n]
     size = _pt(style, "quote")
-    low = _pt(style, "body_small")
+    low = max(_pt(style, "body_small"), K.floor_pt("引用"))   # 引用は本文の下限より小さくしない
     who_pt = _pt(style, "body")
     role_pt = _pt(style, "caption")
     pad = 0.34
@@ -750,6 +819,10 @@ def quote(style, sd):
 
 # ====================================================================== よくある質問
 
+# 回答の目安の文字数（項目の数ごと。ここに無い 5 個以上は 35 文字）。4 個以上は 2 列になることがある
+_FAQ_ANSWER = {1: 205, 2: 205, 3: 120, 4: 90}
+
+
 def _faq_levels(style):
     """文字・印・間隔の段階（大きい順）。q は質問、a は回答、mk は印（Q・A の丸）の大きさ。"""
     ih, b, bs = (_pt(style, k) for k in ("item_head", "body", "body_small"))
@@ -758,6 +831,9 @@ def _faq_levels(style):
            {"mk": "s", "q": bs, "a": bs, "sep": 0.2, "qa": 0.06}]
     for p in out:
         p["d"] = style.MARKER[p["mk"]][0]
+        # 文字は下限（K.floor_pt）より小さくしない。質問は回答より小さくしない
+        p["a"] = max(p["a"], K.floor_pt("回答"))
+        p["q"] = max(p["q"], K.floor_pt("質問"), p["a"])
     return out
 
 
@@ -776,15 +852,17 @@ def _faq_heights(items, w, p):
 
 
 def _faq_fit(style, items, w, h, levels=None):
-    """高さ h に収まる段階を選ぶ。一番小さい段階でも入らなければ、回答を 10pt まで少しずつ縮める。"""
+    """高さ h に収まる段階を選ぶ。一番小さい段階でも入らなければ、回答を下限（K.floor_pt）まで少しずつ縮め、
+    項目の間（0.14 まで）と質問と回答の間（0.04 まで）も詰める。文字が下限でも、間を詰め切るまで試す。"""
     levels = levels or _faq_levels(style)
     for p in levels:
         if _faq_heights(items, w, p)[1] <= h:
             return p
     p = dict(levels[-1])
-    while _faq_heights(items, w, p)[1] > h and p["a"] > 10:
-        p["a"] -= 0.5
-        p["q"] = max(p["a"], p["q"] - 0.5)
+    while _faq_heights(items, w, p)[1] > h and (
+            p["a"] > K.floor_pt("回答") or p["sep"] > 0.14 or p["qa"] > 0.04):
+        p["a"] = max(K.floor_pt("回答"), p["a"] - 0.5)
+        p["q"] = max(p["a"], K.floor_pt("質問"), p["q"] - 0.5)
         p["sep"] = max(0.14, p["sep"] - 0.02)
         p["qa"] = max(0.04, p["qa"] - 0.01)
     return p
@@ -819,7 +897,7 @@ def _faq_column(style, s, a, items, p, sep, row_h=None):
     y = a.y
     for k, (it, (qh, ah)) in enumerate(zip(items, hs)):
         top = y
-        K.max_chars_warn(it.get("q", ""), 40, "質問")
+        K.max_chars_warn(it.get("q", ""), 35, "質問")
         # 質問の Q は濃い丸、回答の A は控えめな丸
         style.marker(s, a.x, y, "Q", p["mk"], solid=True)
         off = (d - p["q"] * K.LINE_HEIGHT / 72) / 2
@@ -856,9 +934,10 @@ def faq(style, sd):
         items.append(it)
     if not items:
         return
-    # 回答の文字数の上限は、2列に分ける前の全体の数で決める
+    # 回答の文字数の目安は、2列に分ける前の全体の数で決める（lead・callout・note なしで入る数の 9 割。
+    # slide-types.md の faq）
     for it in items:
-        K.max_chars_warn(it.get("a", ""), 75 if len(items) <= 3 else 30, "回答")
+        K.max_chars_warn(it.get("a", ""), _FAQ_ANSWER.get(len(items), 35), "回答")
     levels = _faq_levels(style)
     cols = [(a, items)]
     # 1列で、質問を本文の大きさまで縮めても入らないときは2列にする（4個以上のとき）

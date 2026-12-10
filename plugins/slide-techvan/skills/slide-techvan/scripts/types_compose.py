@@ -21,7 +21,9 @@ from renderers import register, check_count
 
 # ====================================================================== 小さな部品（この型だけで使う）
 
-SAFE = 0.95   # 文字幅の見積もりに持たせる余裕（実際のフォントは見積もりより少し広いことがある）
+# 組み方（文字の大きさ・枠の高さ）を決める見積もりで、K.count_lines の余裕（K.FIT_FILL）にさらに掛ける余裕。
+# 描くときの「収まるか」の判定（add_text）より少し狭く見て、ちょうどの組み方を選ばない
+SAFE = 0.95
 
 
 def _s(v):
@@ -157,9 +159,9 @@ def _em(text, bold=False):
     return K.text_em(K.plain(text), bold)
 
 
-def _lines_h(text, w, size, bold=False, max_lines=None, line_spacing=1.0):
-    """幅 w に流したときの高さの見積もり（幅は SAFE だけ狭く見る）。"""
-    n = K.count_lines(K.plain(text), w * SAFE, size, bold)
+def _lines_h(text, w, size, bold=False, max_lines=None, line_spacing=1.0, safe=SAFE):
+    """幅 w に流したときの高さの見積もり（幅は safe 倍に狭く見る。safe=1.0 は描くときの「収まるか」の判定と同じ）。"""
+    n = K.count_lines(K.plain(text), w * safe, size, bold)
     if max_lines:
         n = min(n, max_lines)
     return n * size * K.LINE_HEIGHT * line_spacing / 72
@@ -175,11 +177,20 @@ def _balanced_w(text, w, size, bold=False):
     return w if bw >= w or K.count_lines(plain, bw * SAFE, size, bold) > n else bw
 
 
-def _points_h(points, w, size, para_space=4, line_spacing=1.05):
-    """箇条書き（行頭記号つき）の高さの見積もり。"""
+def _frame_safe(text):
+    """組み方を選んだあとの枠の高さを数える幅の割合（_lines_h の safe）。日本語だけの文は描くときの判定と同じ 1.0。
+    半角の英数字をふくむ文は SAFE のまま。LibreOffice は英数字と日本語の間に約 0.25 文字の空きを足して描くが、
+    count_lines はこの空きを数えないので、1.0 で数えた枠では、英字まじりの本文が描くと 1 行多くなり、
+    下の箇条書きに重なることがある（SAFE の余裕なら足りる）。"""
+    return SAFE if any(ch.isascii() and ch.isalnum() for ch in K.plain(text)) else 1.0
+
+
+def _points_h(points, w, size, para_space=4, line_spacing=1.05, frame=False):
+    """箇条書き（行頭記号つき）の高さの見積もり。frame=True は枠の高さを決める数え方（項目ごとに _frame_safe）。"""
     if not points:
         return 0.0
-    h = sum(_lines_h(p, w - 0.22, size, line_spacing=line_spacing) for p in points)
+    h = sum(_lines_h(p, w - 0.22, size, line_spacing=line_spacing,
+                     safe=_frame_safe(p) if frame else SAFE) for p in points)
     return h + (len(points) - 1) * para_space / 72
 
 
@@ -198,6 +209,76 @@ def _steps(hi, lo):
         out.append(v)
         v -= 0.5
     return out
+
+
+# LibreOffice は半角の英数字と日本語（かな・漢字・全角の記号）の間に約 0.25 文字の空きを足して描く
+# （README「文字の大きさの下限」。章扉の見出しの line_fit_size の説明と同じ）。K.count_lines・K.heading_line_count は
+# この空きを数えないので、行数ちょうどの枠に入れる短い文（手順の矢羽根の期間）は、この分だけ幅を狭く見る
+LATIN_GAP = 0.25
+
+
+def _latin_gaps(text):
+    """半角の英数字と、半角でない文字（空白は除く）が隣り合う所の数（「2026年4月」は 3 か所）。"""
+    t = K.plain(text)
+    return sum(1 for a, b in zip(t, t[1:])
+               if (a.isascii() and a.isalnum() and not b.isascii() and not b.isspace())
+               or (b.isascii() and b.isalnum() and not a.isascii() and not a.isspace()))
+
+
+def _period_lines(word, w, size):
+    """矢羽根の期間（太字）を幅 w に size で書いたときの行数の見積もり。見出しと同じ数え方（K.heading_line_count。
+    行の幅の K.HEAD_FILL 倍）と、小さい「っ」「ゃ」などを行頭に置かずに前の文字と一緒に次の行へ送る数え方
+    （LibreOffice の禁則。K.SMALL_KANA。styles_impl の _card_title_count と同じ）の多い方。
+    英数字と日本語の間の空き（_latin_gaps × LATIN_GAP 文字）の分だけ、幅を狭く見る（n 行に分かれるときは、
+    空きも n 行に分かれるとみて、1 行あたり 1/n ずつ狭く見る）。"""
+    gap = _latin_gaps(word) * LATIN_GAP * size / 72
+
+    def count(wid):
+        return max(K.heading_line_count(word, wid, size, True),
+                   K.count_lines(K.plain(word), wid, size, True, no_head=K.NO_LINE_HEAD | K.SMALL_KANA))
+    n = 1
+    while count(w - gap / n) > n and n < 9:
+        n += 1
+    return max(n, count(w))
+
+
+def _period_fit(word, w, h, hi, lo):
+    """矢羽根の期間の大きさと文字の枠の幅 (大きさ, 幅)。期間は短いラベルなので、1 行に入る一番大きい大きさにする
+    （矢羽根が 2 行の高さでも、大きいまま 2 行にすると最後の行が 1〜2 文字だけになる）。lo でも 1 行に入らなければ、
+    矢羽根の高さ h に入る行数で一番大きい大きさにし、枠の幅を行の長さがそろう幅に狭める（1〜2 文字だけの行を作らない）。
+    それでも入らなければ lo にして「枠に収まりません」と警告する（描くときの判定 count_lines でも入らないときは、
+    描くときに同じ警告が出るので、ここでは出さない）。"""
+    sizes = _steps(hi, lo)
+    one = next((v for v in sizes if _period_lines(word, w, v) <= 1), None)
+    if one is not None:
+        return one, w
+    for v in sizes:
+        n = _period_lines(word, w, v)
+        if n * v * K.LINE_HEIGHT / 72.0 <= h:
+            em = K.text_em(K.plain(word), True) + _latin_gaps(word) * LATIN_GAP
+            bw = (math.ceil(em / n) + 1) * v / 72 / K.HEAD_FILL
+            return v, (bw if bw < w and _period_lines(word, bw, v) <= n else w)
+    if K.text_height(K.plain(word), w, lo, True) <= h:
+        K.WARN.add("文字が多すぎて枠に収まりません（ステップの期間…）。文を短くしてください")
+    return lo, w
+
+
+def _spills(tb, points, size, para_space, line_spacing=1.0):
+    """描いた箇条書き（行頭記号つき）が、段落の間（para_space）も数えると文字の枠 tb からはみ出すか
+    （add_text の「収まりません」の判定は段落の間を数えない）。"""
+    need = K.text_height("\n".join(K.plain(p) for p in points), tb.width / 914400 - 0.22, size,
+                         line_spacing=line_spacing)
+    return need + (len(points) - 1) * para_space / 72 > tb.height / 914400 + 0.02
+
+
+def _hint_if_over(before, msg, spill=False):
+    """描いた文字が枠に入らなかったとき（描く前の警告 before から add_text の「収まりません」の警告が
+    増えたか、箇条書きが段落の間を数えてはみ出すとき（spill））だけ、型の案内 msg を 1 行足す。
+    同じ警告は 1 行にまとめられて行の数が増えないことがあるので、行の数ではなく中身で比べる。
+    見積もり（_lines_h）は幅に余裕（SAFE）を持たせるので、見積もりだけで「入らない」と決めたときに、
+    描いた文字が枠に収まっていれば警告しない（空きがあるのに警告しないように）。"""
+    if spill or K.WARN.items != before:
+        K.WARN.add(msg)
 
 
 # ====================================================================== compare（2列の比較）
@@ -231,14 +312,16 @@ def compare(style, sd):
     arrow = _s(sd.get("arrow"))
     K.max_chars_warn(arrow, 8, "矢印の言葉")
     for side in sides:
+        # 目安は lead・callout・note を付けないときの上限（v0.10.2 で測り直した。callout を付けると箇条書きは
+        # 15 文字、lead・callout・note を全部付けると本文も 45 文字まで。slide-types.md の compare）
         K.max_chars_warn(side["heading"], 30, "比較の見出し")
-        K.max_chars_warn(side["body"], 60, "比較の本文")
+        K.max_chars_warn(side["body"], 75, "比較の本文")
         limit = 2 if side["body"] else 4
         if len(side["points"]) > limit:
             K.WARN.add(f"比較の箇条書きは {limit} 個までにしてください（いまは {len(side['points'])} 個"
                        + ("。本文があるときは 2 個まで）" if side["body"] else "）"))
         for p in side["points"]:
-            K.max_chars_warn(p, 25, "比較の箇条書き")
+            K.max_chars_warn(p, 30, "比較の箇条書き")
     z = _scale(style)
     hs, ls = z["item_head"], z["body_small"]
     mid = max(1.3, min(2.0, _em(arrow, True) * ls / 72 + 0.35)) if arrow else 0.95
@@ -251,32 +334,43 @@ def compare(style, sd):
         return {"pad": pad, "iw": w - 2 * pad, "gap": 0.08 if compact else 0.12,
                 "lh": _pill_h(lsz), "ls": lsz, "lgap": 0.1 if compact else 0.14}
 
-    def need(side, size, compact):
+    def need(side, size, compact, frame=False):
+        """カードの高さの見積もり。frame=True は、選んだ組み方の枠とカードの高さを決める数え方
+        （見出しは描くときの判定と同じ 1.0、本文と箇条書きは _frame_safe）。"""
         d = dims(compact)
         h = 2 * d["pad"]
         if side["label"]:
             h += d["lh"] + d["lgap"]
         if side["heading"]:
-            h += _lines_h(side["heading"], d["iw"], hs, True, 3) + 0.06 + 2 * d["gap"]
+            h += (_lines_h(side["heading"], d["iw"], hs, True, 3, safe=1.0 if frame else SAFE)
+                  + 0.06 + 2 * d["gap"])
         if side["body"]:
-            h += _lines_h(side["body"], d["iw"], size, line_spacing=1.08) + 0.12
-        return h + _points_h(side["points"], d["iw"], size, 6, 1.08)
+            h += _lines_h(side["body"], d["iw"], size, line_spacing=1.08,
+                          safe=_frame_safe(side["body"]) if frame else SAFE) + 0.12
+        return h + _points_h(side["points"], d["iw"], size, 6, 1.08, frame=frame)
 
     # 本文は 2 つの側なのでゆったり（body_large）→ body → body_small。
-    # それでも収まらなければ余白を詰めて 10pt まで縮める
-    plans = [(v, False) for v in _uniq((z["body_large"], z["body"], z["body_small"]))]
-    plans += [(v, True) for v in _steps(z["body_small"], 10)]
+    # それでも収まらなければ余白を詰める。本文と箇条書きは下限（K.floor_pt）より小さくしない
+    low = K.floor_pt("比較の本文")
+    plans = [(v, False)
+             for v in _uniq(max(v, low) for v in (z["body_large"], z["body"], z["body_small"]))]
+    plans += [(v, True) for v in _steps(max(z["body_small"], low), low)]
+    over = False
     for size, compact in plans:
         if max(need(x, size, compact) for x in sides) <= a.h:
             break
     else:
-        K.WARN.add("比較の文字が多すぎて枠に収まりません。箇条書きを減らすか、文を短くしてください")
+        over = True
     d = dims(compact)
     pad, iw = d["pad"], d["iw"]
-    # カードは本体の上端から。高さは中身に合わせ（低すぎると貧弱なので 2.3 インチ以上）、余りは下に残す
-    box_h = min(a.h, max(max(need(x, size, compact) for x in sides) + 0.2, min(a.h, 2.3)))
+    # カードは本体の上端から。高さは中身に合わせ（低すぎると貧弱なので 2.3 インチ以上）、余りは下に残す。
+    # 大きさと組み方は余裕（SAFE）を見て選び、枠とカードの高さは need(frame=True) で決める。日本語だけの文は
+    # 描くときの判定と同じ数え方（SAFE で数えると、描くと 4 行の本文を 5 行と見て、本文の下に 1 行分の空きができる）、
+    # 英数字をふくむ本文・箇条書きは SAFE のまま（_frame_safe。英数字と日本語の間の空きの分）
+    box_h = min(a.h, max(max(need(x, size, compact, True) for x in sides) + 0.2, min(a.h, 2.3)))
     y0 = a.y
     fill, on = _strong(c)
+    before, spill = list(K.WARN.items), False
     for k, side in enumerate(sides):
         right = k == 1
         x = a.x + k * (w + mid)
@@ -291,21 +385,25 @@ def compare(style, sd):
                        side["label"], "primary" if right else "soft", d["ls"])
             y += d["lh"] + d["lgap"]
         if side["heading"]:
-            hh = _lines_h(side["heading"], iw, hs, True, 3) + 0.06
+            hh = _lines_h(side["heading"], iw, hs, True, 3, safe=1.0) + 0.06
             style.text(s, x + pad, y, iw, hh, side["heading"], hs, c["heading"], bold=True,
                        anchor="m", fit_min=max(11, hs - 4), label="比較の見出し", line_spacing=1.0)
             y += hh + d["gap"]
             _rule(style, s, x + pad, x + w - pad, y, bg)
             y += d["gap"]
         if side["body"]:
-            bh = _lines_h(side["body"], iw, size, line_spacing=1.08) + 0.06
+            bh = _lines_h(side["body"], iw, size, line_spacing=1.08, safe=_frame_safe(side["body"])) + 0.06
             style.text(s, x + pad, y, iw, min(bh, bottom - y), side["body"], size, c["text"],
                        anchor="t", fit_min=9, label="比較の本文", line_spacing=1.08)
             y += bh + 0.06
         if side["points"]:
-            style.text(s, x + pad, y, iw, max(0.2, bottom - y + 0.04), side["points"], size,
-                       c["text"], anchor="t", fit_min=9, label="比較の箇条書き", bullet="・",
-                       bullet_color=fill, para_space=6, line_spacing=1.08)
+            tb = style.text(s, x + pad, y, iw, max(0.2, bottom - y + 0.04), side["points"], size,
+                            c["text"], anchor="t", fit_min=9, label="比較の箇条書き", bullet="・",
+                            bullet_color=fill, para_space=6, line_spacing=1.08)
+            spill = spill or _spills(tb, side["points"], size, 6, 1.08)
+    if over:
+        _hint_if_over(before, "比較の文字が多すぎて枠に収まりません。箇条書きを減らすか、文を短くしてください",
+                      spill)
     # 中央の矢印（カードの上下中央。言葉は矢印の下）
     cx = a.x + w + mid / 2
     ah = 0.86
@@ -448,7 +546,8 @@ def options(style, sd):
                 style.text(s, x, y, ow, row_h, v, sym_size, c.get(SYMBOLS[v], c["text"]),
                            align="c", anchor="m")
             else:
-                K.max_chars_warn(v, 16, "評価の文字")
+                # 目安は評価軸 6 個・lead などなしで 1 マスに入る数（callout などを付けて行が低くなると半分ほど）
+                K.max_chars_warn(v, {2: 40, 3: 25}.get(n, 18), "評価の文字")
                 style.text(s, x + 0.12, y, ow - 0.24, row_h, v, txt_size, c["text"], align="c",
                            anchor="m", fit_min=9, label="評価の文字")
     # 4) おすすめの枠（文字の無い枠は読み上げ順の並べ替えでラベルの下に回るので、ラベルは枠の線の上に見える）
@@ -496,12 +595,16 @@ def matrix(style, sd):
     if hl is not None and _index(hl, 4) is None:
         K.WARN.add("highlight は 0〜3 の数にしてください")
         hl = None
+    # 項目の文字数の目安は、項目のいちばん多い象限の数で決まる（4 つの象限は同じ大きさの文字でそろえるため。
+    # lead・callout・note なしの値。callout などを付けたときは slide-types.md の matrix）
+    kmax = max(len(q["items"]) for q in quads)
+    item_max = {0: 150, 1: 150, 2: 75, 3: 50}.get(kmax, 30)
     for q in quads:
         K.max_chars_warn(q["title"], 14, "象限の名前")
         if len(q["items"]) > 4:
             K.WARN.add(f"象限の項目は 4 個までにしてください（「{q['title']}」は {len(q['items'])} 個）")
         for t in q["items"]:
-            K.max_chars_warn(t, 24, "象限の項目")
+            K.max_chars_warn(t, item_max, "象限の項目")
 
     z = _scale(style)
     ts, ws = z["body"], z["caption"]      # 軸と象限の名前（ラベル）・軸の両端の言葉
@@ -526,15 +629,20 @@ def matrix(style, sd):
         _vtext(style, s, lx - 0.2, gy + (gh - ph) / 2, 0.4, ph, ya["label"], ts, on)
     for t, y in ((ya["high"], gy + 0.08), (ya["low"], gy + gh - 0.36)):
         if t:
+            # 縦軸の線の左の細い列（幅 0.54 インチ）に 12pt で 1 行。入るのは 3 文字まで
+            K.max_chars_warn(t, 2, "縦軸の両端の言葉")
             style.text(s, a.x, y, lx - a.x - 0.08, 0.36, t, ws, c["text_muted"], bold=True,
                        align="r", anchor="m", fit_min=9, label="軸の言葉")
     # 横軸: 名前（ラベル）と、左端・右端の言葉
     if xa["label"]:
+        K.max_chars_warn(xa["label"], 20, "横軸の名前")
         pw = _pill_w(xa["label"], ts, 1.1, gw / 2)
         style.pill(s, gx + (gw - pw) / 2, ly - _pill_h(ts) / 2, pw, _pill_h(ts), xa["label"],
                    "primary", ts)
     for t, x, al in ((xa["low"], gx, "l"), (xa["high"], a.right - 1.6, "r")):
         if t:
+            # 幅 1.6 インチに 12pt で 1 行。入るのは 9 文字まで
+            K.max_chars_warn(t, 8, "横軸の両端の言葉")
             style.text(s, x, ly + 0.05, 1.6, 0.32, t, ws, c["text_muted"], bold=True, align=al,
                        anchor="m", fit_min=9, label="軸の言葉")
 
@@ -575,24 +683,34 @@ def matrix(style, sd):
             return nt + (avail - nt - nb) / 2
         return None
 
-    # 1列で body → body_small → 2列（項目が3つ以上の象限があるとき）→ ラベルを縮めて 9pt まで
+    # 1列で body → body_small → 2列（項目が3つ以上の象限があるとき）→ ラベルを縮めて、項目の下限
+    # （K.floor_pt）まで。下限でも収まらなければ縮めずに警告する
     multi = any(len(q["items"]) >= 3 for q in quads)
     col_opts = (1, 2) if multi else (1,)
-    sizes = _uniq((z["body"], z["body_small"]))
+    low = K.floor_pt("象限の項目")
+    sizes = _uniq(max(v, low) for v in (z["body"], z["body_small"]))
     plans = [(v, k, False) for k in col_opts for v in sizes]
-    plans += [(v, k, True) for v in _steps(z["body_small"] - 0.5, 9) for k in col_opts]
+    plans += [(v, k, True) for v in _steps(max(z["body_small"] - 0.5, low), low) for k in col_opts]
+    over = False
     for size, cols, compact in plans:
         ht = top_height(size, cols, compact)
         if ht is not None:
             break
     else:
-        ht = avail / 2
-        K.WARN.add("象限の項目が多すぎて枠に収まりません。項目を減らすか短くしてください")
-    if ht is not None and size < 11:
-        K.WARN.add(f"象限の項目が多いため文字が {size:g}pt まで小さくなっています。"
-                   "項目を減らすか短くしてください")
+        # どの組み方でも入らないときは、はみ出しが一番小さい組み方で描く（候補の最後とは限らない。
+        # 2 列にすると 1 項目が何行にも折り返して、1 列よりはみ出すことがある）。上下は中身の量で分ける
+        def spread(plan):
+            nt = max(need(quads[0], *plan), need(quads[1], *plan))
+            nb = max(need(quads[2], *plan), need(quads[3], *plan))
+            return nt, nb
+
+        size, cols, compact = min(plans, key=lambda p: (round(sum(spread(p)) - avail, 3), -p[0]))
+        nt, nb = spread((size, cols, compact))
+        ht = avail * nt / (nt + nb) if nt + nb > 0 else avail / 2
+        over = True
     heights = [ht, avail - ht]
     d = qdims(compact)
+    before, spill = list(K.WARN.items), False
     for i, q in enumerate(quads):
         r, col = divmod(i, 2)
         qa = Area(gx + col * (qw + gap), gy + r * (heights[0] + gap), qw, heights[r])
@@ -613,10 +731,13 @@ def matrix(style, sd):
         cw = (iw - 0.25) / 2 if cols == 2 else iw
         for k, part in enumerate((items[:half], items[half:])):
             if part:
-                style.text(s, qa.x + pad + k * (cw + 0.25), y, cw, qa.bottom - d["bot"] + 0.04 - y,
-                           part, size, c["text"], anchor="t", fit_min=9, label="象限の項目",
-                           bullet="・", bullet_color=fill, para_space=d["para"],
-                           line_spacing=1.05)
+                tb = style.text(s, qa.x + pad + k * (cw + 0.25), y, cw,
+                                qa.bottom - d["bot"] + 0.04 - y, part, size, c["text"], anchor="t",
+                                fit_min=9, label="象限の項目", bullet="・", bullet_color=fill,
+                                para_space=d["para"], line_spacing=1.05)
+                spill = spill or _spills(tb, part, size, d["para"], 1.05)
+    if over:
+        _hint_if_over(before, "象限の項目が多すぎて枠に収まりません。項目を減らすか短くしてください", spill)
 
 
 # ====================================================================== process（手順・フェーズ）
@@ -653,13 +774,18 @@ def process(style, sd):
     def step_no(i):
         """STEP n の代わりの記号（label を 1 つでも書いたら、全部 label を使う）。"""
         return steps[i]["label"] if has_label else f"STEP {i + 1}"
-    body_max = 85 if n <= 3 else (60 if n == 4 else (45 if n == 5 else 30))
+    # 本文・箇条書きの目安は、lead・callout・note を付けないときに入る数（v0.10.2 で測り直した。
+    # callout などを付けたとき・本文と箇条書きを両方書くときは slide-types.md の process）
+    body_max = {2: 195, 3: 110, 4: 80, 5: 55}.get(n, 45)
+    point_max = {2: 55, 3: 35, 4: 20, 5: 25}.get(n, 20)
     points_max = 3 if n <= 4 else 2
     for st in steps:
         K.max_chars_warn(st["title"], 16, "ステップの名前")
         K.max_chars_warn(st["period"], 12, "ステップの期間")
         K.max_chars_warn(st["label"], 8, "ステップの記号")
         K.max_chars_warn(st["body"], body_max, "ステップの本文")
+        for p in st["points"]:
+            K.max_chars_warn(p, point_max, "ステップの箇条書き")
         if len(st["points"]) > points_max:
             K.WARN.add(f"ステップの箇条書きは {points_max} 個までにしてください（「{st['title']}」は "
                        f"{len(st['points'])} 個）")
@@ -701,9 +827,11 @@ def process(style, sd):
         return h + points_h(st, size, d)
 
     # いちばん中身の多いカードで大きさを決め、全部のカードを同じ大きさで書く。
-    # body_small でも収まらなければ、余白を詰めて 9pt まで
-    plans = [(v, False) for v in _uniq((first, z["body"], z["body_small"])) if v <= first]
-    plans += [(v, True) for v in _steps(z["body_small"] - 0.5, 9)]
+    # body_small でも収まらなければ余白を詰める。本文と箇条書きは下限（K.floor_pt）より小さくしない
+    low = K.floor_pt("ステップの本文")
+    plans = [(v, False) for v in _uniq(max(v, low) for v in (first, z["body"], z["body_small"])
+                                       if v <= first)]
+    plans += [(v, True) for v in _steps(max(z["body_small"] - 0.5, low), low)]
     over = False
     for size, compact in plans:
         d = dims(compact)
@@ -711,7 +839,6 @@ def process(style, sd):
             break
     else:
         over = True
-        K.WARN.add("ステップの文字が多すぎて枠に収まりません。本文を短くするか、箇条書きを減らしてください")
     ch, pad = d["ch"], d["pad"]
     iw = w - 2 * pad
     th = title_h(d)
@@ -730,12 +857,17 @@ def process(style, sd):
         shp.adjustments[0] = tip / ch
         word = st["period"] if has_period else step_no(i)
         if word:
-            # 文字の枠は左右に同じだけ空けて、カードの中央にそろえる
-            style.text(s, x + tip, y0, w - 2 * tip, ch, word, wsize, on, bold=True, align="c",
-                       anchor="m", fit_min=9, label="ステップの期間", margin=0)
+            # 文字の枠は左右に同じだけ空けて、カードの中央にそろえる。大きさと枠の幅は _period_fit で決める
+            # （1 行に入る一番大きい大きさ。入らなければ矢羽根の高さに入る行数で、行の長さをそろえる）
+            ww = w - 2 * tip
+            wpt, bw = _period_fit(word, ww, ch, wsize, K.floor_pt("ステップの期間"))
+            style.text(s, x + tip + (ww - bw) / 2, y0, bw, ch, word, wpt, on, bold=True, align="c",
+                       anchor="m", fit_min=wpt, label="ステップの期間", margin=0)
     # カード
     top = y0 + ch + d["cg"]
-    fit = 9 if over else None             # 収まるときは縮めない（大きさをそろえる）
+    # 縮めない（大きさをそろえる）。収まらないときは、入らない文字を add_text が警告する
+    fit = size if over else None
+    before, spill = list(K.WARN.items), False
     for i, st in enumerate(steps):
         x = a.x + i * (w + gap)
         card = style.plain_card(s, Area(x, top, w, h))
@@ -743,9 +875,12 @@ def process(style, sd):
         y = top + pad
         bottom = top + h - pad + 0.06
         if has_period:
+            # 書かれた記号（label）は 1 行の枠からはみ出すと名前に重なるので、入らなければ警告する
+            # （STEP n は必ず入るので名前を付けない）
             style.text(s, x + pad, y - 0.02, iw, d["lh"], step_no(i), z["caption"],
                        _ink(c, color(i), bg), bold=True, anchor="m",
-                       latin=style.font("number_latin"), spacing=1)
+                       latin=style.font("number_latin"), spacing=1,
+                       label="ステップの記号" if has_label else "")
             y += d["lh"]
         style.text(s, x + pad, y, iw, th, st["title"], tsize, c["heading"], bold=True,
                    anchor="m", fit_min=11, label="ステップの名前", line_spacing=1.0)
@@ -759,9 +894,13 @@ def process(style, sd):
             y += bh + 0.04
         if st["points"]:
             ph = points_h(st, size, d) + 0.06
-            style.text(s, x + pad, y, iw, max(0.2, min(ph, bottom - y)), st["points"], size,
-                       c["text"], anchor="t", fit_min=fit, label="ステップの箇条書き", bullet="・",
-                       bullet_color=color(i), para_space=2)
+            tb = style.text(s, x + pad, y, iw, max(0.2, min(ph, bottom - y)), st["points"], size,
+                            c["text"], anchor="t", fit_min=fit, label="ステップの箇条書き",
+                            bullet="・", bullet_color=color(i), para_space=2)
+            spill = spill or _spills(tb, st["points"], size, 2)
+    if over:
+        _hint_if_over(before, "ステップの文字が多すぎて枠に収まりません。本文を短くするか、箇条書きを減らしてください",
+                      spill)
 
 
 # ====================================================================== tree（ロジックツリー）
@@ -798,8 +937,9 @@ def tree(style, sd):
         K.max_chars_warn(b["text"], 16, "ツリーの枝")
         if len(b["children"]) > 4:
             K.WARN.add(f"枝の子は 4 個までにしてください（「{b['text']}」は {len(b['children'])} 個）")
+        # 葉の目安は、その枝の葉の数で変わる（lead・callout・note なしの値。付けたときは slide-types.md の tree）
         for t in b["children"]:
-            K.max_chars_warn(t, 22, "ツリーの葉")
+            K.max_chars_warn(t, 55 if len(b["children"]) <= 2 else 25, "ツリーの葉")
     hl = sd.get("highlight")
     if hl is not None and _index(hl, len(branches)) is None:
         K.WARN.add(f"highlight は 0〜{len(branches) - 1} の数にしてください")
@@ -848,6 +988,7 @@ def tree(style, sd):
                 break
     # 2) 枝ごとに葉を1枚のカード（箇条書き）にまとめる組み方。1列 → 2列 → 縮める
     card = None
+    over_msg = None                       # 葉が入らないときの案内（描いた葉がはみ出したときだけ出す）
     if has_child and box is None:
         gg = 0.16
 
@@ -861,17 +1002,35 @@ def tree(style, sd):
             return max(_points_h(kids[:half], col_w, size, 3, 1.0),
                        _points_h(kids[half:], col_w, size, 3, 1.0)) + 0.24
 
-        def try_cards(rw, bw, gx):
+        def branch_h(bw):
+            return max(0.56, _lines_h(max((b["text"] for b in branches), key=len), bw - 0.36,
+                                      branch_size(bw), True) + 0.24)
+
+        def try_cards(rw, bw, gx, kids=None):
+            """kids: 枝ごとの葉（省略すると書かれた葉。葉を短くしたら入るかを試すときに渡す）。"""
+            kids = kids or [b["children"] for b in branches]
             cw = leaf_room(rw, bw, gx)
-            bh = max(0.56, _lines_h(max((b["text"] for b in branches), key=len), bw - 0.36,
-                                    branch_size(bw), True) + 0.24)
+            bh = branch_h(bw)
             plans = [(v, k) for k in (1, 2) for v in leaf_sizes]
-            plans += [(v, k) for v in _steps(z["body_small"] - 0.5, 10) for k in (1, 2)]
+            # 縮めるのは葉の下限（K.floor_pt）まで。下限より小さく見積もると、描くときに下限へ引き上げられてはみ出す
+            leaf_low = K.floor_pt("ツリーの葉")
+            plans += [(v, k) for v in _steps(max(z["body_small"] - 0.5, leaf_low), leaf_low) for k in (1, 2)]
             for size, cols in plans:
-                needs = [max(bh, card_need(b["children"], size, cols, cw)) for b in branches]
+                needs = [max(bh, card_need(ks, size, cols, cw)) for ks in kids]
                 if sum(needs) + gg * (nb - 1) <= a.h:
                     return size, cols, cw, needs, bh
             return None
+
+        def squeeze_fits(rw, bw, gx, kids):
+            """入らないときの描き方（下の card = (size, 2, …)）と同じ縮め方で、葉が入るか。葉は下限の大きさ・2 列。
+            足りない高さは枝ごとの高さ（枝の箱か葉のカードの高い方）の比で按分し、枝の箱も一緒に低くなる。
+            try_cards は枝の箱を縮めずに見積もるので、葉を短くすれば入るのに「入らない」と見ることがある"""
+            size, cw = K.floor_pt("ツリーの葉"), leaf_room(rw, bw, gx)
+            bh = branch_h(bw)
+            need = [card_need(ks, size, 2, cw) for ks in kids]
+            alloc = [max(bh, h) for h in need]
+            ratio = min(1.0, (a.h - gg * (nb - 1)) / sum(alloc))
+            return all(h <= g * ratio for h, g in zip(need, alloc))
 
         card = try_cards(rw, bw, gx)
         if card is None:
@@ -880,11 +1039,20 @@ def tree(style, sd):
             bw = min(bw, max(2.3, min(2.8, b_em * z["body_large"] / 72 / SAFE + 0.4)))
             card = try_cards(rw, bw, gx)
         if card is None:
-            K.WARN.add("ツリーの葉が多すぎて枠に収まりません。葉を減らすか、"
-                       "枝ごとに3つ以上あるときは葉を 16 文字以内にしてください")
-            size, cols, cw = 10, 2, leaf_room(rw, bw, gx)
-            needs = [max(0.56, card_need(b["children"], size, cols, cw)) for b in branches]
-            card = (size, cols, cw, needs, 0.56)
+            # 葉を何文字にすれば入るか（見積もり）。この数を案内する（葉の数・枝の数・lead などで変わる）。
+            # 描くときと同じく、枝の箱も低くして入る数まで数える（squeeze_fits）
+            def cut(n):
+                return [[K.plain(t)[:n] for t in b["children"]] for b in branches]
+
+            fit_n = next((n for n in range(max(len(K.plain(t)) for t in leaves) - 1, 3, -1)
+                          if try_cards(rw, bw, gx, cut(n)) or squeeze_fits(rw, bw, gx, cut(n))), 0)
+            over_msg = ("ツリーの葉が多すぎて枠に収まりません。葉を減らすか、"
+                        + (f"葉を {fit_n} 文字以内にしてください" if fit_n
+                           else "枝を分けて 2 ページにしてください"))
+            size, cols, cw = K.floor_pt("ツリーの葉"), 2, leaf_room(rw, bw, gx)
+            bh = branch_h(bw)
+            needs = [max(bh, card_need(b["children"], size, cols, cw)) for b in branches]
+            card = (size, cols, cw, needs, bh)
     bs = branch_size(bw)
     # 縦の大きさ: 枝の箱は全部同じ高さ。葉の束（または葉のカード）の上下中央に置く
     if card:
@@ -900,7 +1068,9 @@ def tree(style, sd):
         gg, sg, slot_h, fs = box
         kids_h = [max(1, k) * slot_h + (max(1, k) - 1) * sg for k in kid_n]
         bh = max(slot_h, 0.9)
-        while bh > slot_h and sum(max(h, bh) for h in kids_h) + gg * (nb - 1) > a.h:
+        # 葉の束が本体の高さちょうどのとき（slot_h は本体の高さから割り出す）、計算の誤差で枝の箱を
+        # 縮めすぎないよう、少しの差は見逃す
+        while bh > slot_h and sum(max(h, bh) for h in kids_h) + gg * (nb - 1) > a.h + 1e-6:
             bh = max(slot_h, bh - 0.02)
         group_h = [max(h, bh) for h in kids_h]
     else:
@@ -929,6 +1099,7 @@ def tree(style, sd):
     rm = top + target
     y = top
     mids = []
+    before = list(K.WARN.items)
     for i, b in enumerate(branches):
         gh = group_h[i]
         on_hl = i == hl
@@ -975,6 +1146,9 @@ def tree(style, sd):
                 for km in kid_mids:
                     K.add_line(s.shapes, sx, km, lx, km, lc, lwid)
         y += gh + gg
+    if over_msg:
+        # 見積もり（幅に余裕 SAFE）では入らなくても、描いた葉が枠に収まっていれば警告しない
+        _hint_if_over(before, over_msg)
     # 根と、根から枝への線（幹を1本引き、各枝へ分ける。強調する枝へは根から1本の濃い線）
     rbox = style.plain_card(s, Area(rx, rm - rh / 2, rw, rh))
     _recolor(rbox, fill=fill, line=fill)

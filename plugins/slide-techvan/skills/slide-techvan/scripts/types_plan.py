@@ -52,17 +52,20 @@ def _pill_h(size):
     return _line_h(size) + 0.14
 
 
-SAFE = 0.95   # 文字幅の見積もりに持たせる余裕（実際のフォントは見積もりより少し広いことがある）
+# 組み方（文字の大きさ・枠の高さ）を決める見積もりで、K.count_lines の余裕（K.FIT_FILL）にさらに掛ける余裕。
+# 描くときの「収まるか」の判定（add_text）より少し狭く見て、ちょうどの組み方を選ばない
+SAFE = 0.95
 
 
-def _balanced_w(text, w, size, bold=False):
-    """折り返すときに各行の長さがそろう文字の枠の幅（1〜2 文字だけ次の行に送らない）。"""
+def _balanced_w(text, w, size, bold=False, safe=SAFE):
+    """折り返すときに各行の長さがそろう文字の枠の幅（1〜2 文字だけ次の行に送らない）。
+    幅 w を safe 倍に見て数えた行数より、行が増えない幅にする（safe=1.0 は描くときの判定と同じ数え方）。"""
     plain = K.plain(K.as_text(text))
-    n = K.count_lines(plain, w * SAFE, size, bold)
+    n = K.count_lines(plain, w * safe, size, bold)
     if n <= 1:
         return w
-    bw = (math.ceil(K.text_em(plain, bold) / n) + 1.5) * size / 72 / SAFE
-    return w if bw >= w or K.count_lines(plain, bw * SAFE, size, bold) > n else bw
+    bw = (math.ceil(K.text_em(plain, bold) / n) + 1.5) * size / 72 / safe
+    return w if bw >= w or K.count_lines(plain, bw * safe, size, bold) > n else bw
 
 
 def _mix(a, b, t):
@@ -267,16 +270,22 @@ def _points_panel(style, s, a, points, title):
         need = max([d] + hs)
         return d, tx, tw, lh, off, hs, need
 
-    # 丸は中（m）→ 小（s）。文字は本文の大きさから小さめの本文まで。それでも入らなければ縮める
-    plans = [(k, v) for k in ("m", "s") for v in sorted({z["body"], z["body_small"]}, reverse=True)]
-    v = z["body_small"] - 0.5
-    while v >= 9.5:
-        plans.append(("s", v))
-        v -= 0.5
-    for key, size in plans:
-        d, tx, tw, lh, off, hs, need = layout(key, size)
-        if n * (need + sep) - sep <= avail:
-            break
+    # 丸は中（m）→ 小（s）。文字は本文の大きさから小さめの本文まで。ただし読み取りのポイントの下限
+    # （18pt）より小さい大きさでは見積もらない（描くときに下限へ引き上げられて、はみ出すため）
+    low = K.floor_pt("読み取りのポイント")
+    plans = []
+    for k in ("m", "s"):
+        for v in sorted({max(sz, low) for sz in (z["body"], z["body_small"])}, reverse=True):
+            plans.append((k, v))
+    # 下の余白（0.24）で入らなければ、余白を 0.1 まで詰めて入れる（文が面の中に収まるなら警告しない）
+    for room in (avail, a.bottom - 0.1 - top):
+        for key, size in plans:
+            d, tx, tw, lh, off, hs, need = layout(key, size)
+            if n * (need + sep) - sep <= room:
+                break
+        else:
+            continue
+        break
     else:
         K.WARN.add("読み取りのポイントが枠に収まりません。文を短くするか、数を減らしてください")
     pitch = max(need + sep, min(avail / n, need + 1.0))
@@ -288,7 +297,8 @@ def _points_panel(style, s, a, points, title):
     style.sub_heading(s, a.x + pad, head_y, a.w - 2 * pad, title, z["item_head"])
     y = top
     for i, (p, h) in enumerate(zip(points, hs)):
-        K.max_chars_warn(p, {1: 40, 2: 40, 3: 25}.get(len(points), 16), "読み取りのポイント")
+        # 目安は lead・callout・note を付けないときに入る数の 9 割（slide-types.md の chart）
+        K.max_chars_warn(p, {1: 45, 2: 45, 3: 25}.get(len(points), 18), "読み取りのポイント")
         style.marker(s, a.x + pad, y + max(0.0, (lh - d) / 2), i + 1, key)
         style.text(s, tx, y + off, _balanced_w(p, tw - 0.15, size) + 0.15, max(lh, h - off) + 0.04,
                    p, size, c["text"], anchor="t", fit_min=9.5, label="読み取りのポイント",
@@ -557,7 +567,8 @@ def chart(style, sd):
     _font(ch.font, style, z["body_small"], c["text"])
     plot = ch.plots[0]
     many = len(cats) > 8
-    # 値のラベル（多いときは注釈の大きさ）と、強調する値のラベル（一段大きく）
+    # 値のラベル（多いときは注釈の大きさ）と、強調する値のラベル（一段大きく）。
+    # ただしグラフの文字は _font で 14pt 未満にしないので、注釈の大きさ（12pt）を渡しても 14pt になる
     lab_size = z["caption"] if many else z["body_small"]
     lab_big = z["body_small"] if many else z["body"]
 
@@ -765,8 +776,9 @@ def schedule(style, sd):
     if rh < 0.42:
         name_size = own_size = min(ts, z["caption"])
     if rh < 0.34:
-        # 上限を超える数のときも、文字を小さくして枠に収める（0.28 インチまで）
-        name_size = own_size = min(z["caption"], 10)
+        # 上限を超える数のときも、行を詰めて枠に収める（0.28 インチまで）。文字はタスク名・担当の下限
+        # （12pt）より小さくしない（列の幅もこの大きさで決めるので、小さく見積もると描くときにはみ出す）
+        name_size = own_size = max(min(z["caption"], 10), K.floor_pt("タスク名"), K.floor_pt("担当"))
         rh = max(rh, 0.28)
     has_owner = any(t.get("owner") not in (None, "") for t in tasks)
     longest = max(K.text_em(K.plain(K.as_text(t.get("name", ""))), True) for t in tasks)
@@ -819,7 +831,7 @@ def schedule(style, sd):
     for i, t in enumerate(tasks):
         y = yb + i * rh
         name = K.as_text(t.get("name", ""))
-        K.max_chars_warn(name, 20, "タスク名")
+        K.max_chars_warn(name, 30, "タスク名")
         style.text(s, a.x + pad, y, nw - 2 * pad, rh, name, name_size, tc["first_col"], bold=True,
                    anchor="m", fit_min=9.5, label="タスク名", line_spacing=0.95)
         if has_owner:
@@ -910,16 +922,35 @@ def team(style, sd):
     # ---- チームのカードの高さ（いちばん多いものに合わせる）
     inner_w = gw - 0.4
     for g in groups:
-        K.max_chars_warn(g.get("role", ""), 14, "チーム名")
+        # チーム名は 5 チームでも帯の 2 行に入る数。補足は 5 チームのときだけ少ない
+        K.max_chars_warn(g.get("role", ""), 20, "チーム名")
         if g.get("note"):
-            K.max_chars_warn(g["note"], 40, "チームの補足")
-    # チーム名の帯（kpi_tile の帯）の高さ
+            K.max_chars_warn(g["note"], 115 if n <= 4 else 90, "チームの補足")
+    # チーム名の帯（kpi_tile の帯）の高さ。チーム名は描く大きさ（12pt。チーム名の下限）で 1 行に入らなければ、
+    # 帯を 2 行ぶんに広げる（小さい文字を前提にした高さのままだと、カードに空きがあってもはみ出す）
+    # 帯は角丸（kpi_tile の角の丸み style.KPI_BAND_RADIUS）なので、文字の枠はその分だけ左右に狭い
+    # （K.round_inset。描くときの「収まるか」の判定と同じ幅で見る）
     head_h = 0.44
+    role_pt = K.floor_pt("チーム名")
+    role_w = gw - 2 * style.KPI_BAND_RADIUS * K.ROUND_TEXT_INSET
+    if any(K.count_lines(K.plain(g["role"]), role_w, role_pt, True) > 1 for g in groups):
+        head_h = max(head_h, 2 * role_pt * K.LINE_HEIGHT / 72 + 0.08)
 
-    def text_hs(ns, ts):
-        """名前（人数）と補足の高さ（いちばん多いチームに合わせる）。"""
-        name_h = max(K.text_height(K.plain(g["name"]), inner_w * SAFE, ns, True) for g in groups)
-        note_h = max([K.text_height(K.plain(K.as_text(g["note"])), inner_w * SAFE, ts,
+    def note_safe(t):
+        """描くときの数え方（text_hs の draw=True）で補足を数える幅の割合。日本語だけの補足は描くときの判定と同じ 1.0、
+        半角の英数字をふくむ補足は SAFE（LibreOffice は英数字と日本語の間に約 0.25 文字の空きを足して描くので、
+        ちょうどの枠では 1 行多く描かれて枠の下にはみ出す。types_compose の _frame_safe と同じ）。"""
+        return SAFE if any(ch.isascii() and ch.isalnum() for ch in K.plain(K.as_text(t))) else 1.0
+
+    def text_hs(ns, ts, draw=False):
+        """名前（人数）と補足の高さ（いちばん多いチームに合わせる）。draw=True は、描くときの「収まるか」の判定
+        （add_text）に近い数え方での高さ。名前は描く枠の幅（_balanced_w）で数え、SAFE を掛けない。補足は枠の幅いっぱいを
+        note_safe 倍に見て数え（そろえる前の幅で数えるので、補足が長いほど行が多い。アイコンを残すかが長さで
+        行ったり来たりしない）、描くときも、そろえた幅（_balanced_w の safe=note_safe）でこの行数より増やさない。"""
+        name_w = (lambda t: _balanced_w(t, inner_w, ns, True)) if draw else (lambda t: inner_w * SAFE)
+        note_w = (lambda t: inner_w * note_safe(t)) if draw else (lambda t: inner_w * SAFE)
+        name_h = max(K.text_height(K.plain(g["name"]), name_w(g["name"]), ns, True) for g in groups)
+        note_h = max([K.text_height(K.plain(K.as_text(g["note"])), note_w(g["note"]), ts,
                                     line_spacing=1.05) for g in groups if g.get("note")] or [0.0])
         return max(0.34, name_h), note_h
 
@@ -938,11 +969,23 @@ def team(style, sd):
     # 高さが足りないときは、線の長さ → 人のアイコン → 文字の大きさ の順に詰める
     first = (z["item_head"], z["body"]) if n <= 3 else (z["body_large"], z["body_small"])
     plans = [first, (z["body"], z["body_small"]), (z["body_small"], z["caption"])]
+    def first_fit(icons, hs):
+        return next(((icon, conn) for icon in icons for conn in ((0.62, 0.36) if lead else (0.0,))
+                     if need(icon, hs) <= a.h - lead_h - conn + 0.04), None)
+
+    drawn = False   # 高さを描くときの数え方（text_hs の draw=True）で決めたか
     for name_size, note_size in plans:
         hs = text_hs(name_size, note_size)
-        fit = next(((icon, conn) for icon in (0.5, 0.4, 0.0)
-                    for conn in ((0.62, 0.36) if lead else (0.0,))
-                    if need(icon, hs) <= a.h - lead_h - conn + 0.04), None)
+        fit = first_fit((0.5, 0.4), hs)
+        if not fit:
+            # 組み方の見積もり（SAFE を掛ける）では人のアイコンが入らなくても、描くときの判定と同じ数え方なら入るときは、
+            # アイコンを残し、高さもその数え方で決める（上限ちょうどの補足を 1 行多く見積もって、アイコンが消えないように）
+            hd = text_hs(name_size, note_size, draw=True)
+            fit = first_fit((0.5, 0.4), hd)
+            if fit:
+                hs, drawn = hd, True
+            else:
+                fit = first_fit((0.0,), hs)
         if fit:
             break
     else:
@@ -985,7 +1028,8 @@ def team(style, sd):
     for i, g in enumerate(groups):
         x = gx0 + i * (gw + gap)
         box = Area(x, y, gw, card_h)
-        inner = style.kpi_tile(s, box, {"label": g.get("role", "")}, i)
+        inner = style.kpi_tile(s, box, {"label": g.get("role", "")}, i, label="チーム名",
+                               band_h=head_h)
         iy = inner.y + 0.2
         if icon:
             _person(s, x + (gw - icon) / 2, iy, icon, c["bg_alt"], c["primary"])
@@ -999,7 +1043,7 @@ def team(style, sd):
             iy += 0.1
             K.add_line(s.shapes, x + gw * 0.3, iy, x + gw * 0.7, iy, _grid(c), 1.0)
             iy += 0.1
-            bw = _balanced_w(g["note"], inner_w, note_size)
+            bw = _balanced_w(g["note"], inner_w, note_size, safe=note_safe(g["note"]) if drawn else SAFE)
             style.text(s, x + (gw - bw) / 2, iy, bw, max(0.2, y + card_h - iy - 0.12),
                        K.as_text(g["note"]), note_size, c["text"], align="c", anchor="t",
                        fit_min=9.5, label="チームの補足", line_spacing=1.05)
@@ -1069,6 +1113,10 @@ def cost(style, sd):
                 K.WARN.add(f"合計 {_amount(totals[0].get('amount'))} が内訳の和 {sm_txt} と"
                            "一致しません。数字を確認してください")
     notes = _texts(sd.get("notes"))
+    for n in notes:
+        # 前提・注記は lead・callout・note なしで 1 個 55 文字（references/slide-types.md の cost。付けたときの数は
+        # 文書のとおり。入らないときは、下で「小さな文字で1つに」「置く場所がありません」が出る）
+        K.max_chars_warn(n, 55, "費用の注記")
     has_detail = any(it.get("detail") not in (None, "") for it in items)
     nt = len(totals)
     _, ts = _table_sizes(style, z)
@@ -1079,9 +1127,11 @@ def cost(style, sd):
     head = ["項目"] + (["内容"] if has_detail else []) + [f"金額（{unit}）" if unit else "金額"]
     rows = []
     for it in items:
-        K.max_chars_warn(it.get("name", ""), 20, "費用の項目名")
+        # 項目名・内容は 8 個でも表の 2 行に入る数
+        K.max_chars_warn(it.get("name", ""), 25, "費用の項目名")
         row = [K.as_text(it.get("name", ""))]
         if has_detail:
+            K.max_chars_warn(it.get("detail", "") or "", 30, "費用の内容")
             row.append(K.as_text(it.get("detail", "") or ""))
         row.append(_amount(it.get("amount", "")))
         rows.append(row)
@@ -1117,7 +1167,9 @@ def cost(style, sd):
         if found is None:
             tr = cands[-1]
             h = a.h - need[tr] - _notes_gap(True)
-            if h >= K.text_height(K.plain(_notes_line(notes)), tw - 0.08, 8) + 0.04:
+            # 1 行にまとめた形が入るかは、注記の下限（12pt）で確かめる（描くときに下限まで大きくなるため）
+            if h >= K.text_height(K.plain(_notes_line(notes)), tw - 0.08,
+                                  max(8, K.floor_pt("費用の注記"))) + 0.04:
                 K.WARN.add("前提・注記が枠に収まらないため、小さな文字で1つにまとめました。"
                            "注記を減らすか、短くしてください")
                 found = (tr, True, h)
@@ -1164,7 +1216,8 @@ def cost(style, sd):
     big_size = big[min(2 if nt == 1 else 3, len(big) - 1)]
     for i, t in enumerate(totals):
         tile = Area(rx, y, rw, th)
-        inner = style.kpi_tile(s, tile, {"label": K.as_text(t.get("label", "合計"))}, i)
+        inner = style.kpi_tile(s, tile, {"label": K.as_text(t.get("label", "合計"))}, i,
+                               label="合計の名前")
         note = K.as_text(t.get("note", "") or "")
         note_h = 0.42 if note else 0.0
         box_h = inner.h - note_h - 0.14
@@ -1174,8 +1227,10 @@ def cost(style, sd):
         style.kpi_value(s, Area(inner.x + 0.15, inner.y + 0.04, inner.w - 0.3, box_h),
                         _amount(t["amount"]), unit, size)
         if note:
-            K.max_chars_warn(note, 30, "合計の補足")
-            style.kpi_note(s, Area(inner.x, inner.bottom - note_h - 0.1, inner.w, note_h), note)
+            # 補足の欄は 12pt の 1 行（約 20 文字）
+            K.max_chars_warn(note, 18, "合計の補足")
+            style.kpi_note(s, Area(inner.x, inner.bottom - note_h - 0.1, inner.w, note_h), note,
+                           label="合計の補足")
         y += th + 0.24
     if notes_right:
         bottom = min(a.bottom, max(a.y + used, y + _notes_h(style, notes, rw)))
@@ -1284,9 +1339,11 @@ def risks(style, sd):
     ph = min(_pill_h(chip_size), rh - 0.1)
     ah = min(0.3, rh - 0.16)
     cap = z["caption"]
+    # 目安は lead・callout・note を付けないときに入る数の 9 割（slide-types.md の risks）
+    risk_max, meas_max = (70, 90) if n <= 4 else (50, 70) if n == 5 else (35, 45)
     for i, it in enumerate(items):
-        K.max_chars_warn(it.get("risk", ""), 30, "リスク")
-        K.max_chars_warn(it.get("measure", ""), 40, "対策")
+        K.max_chars_warn(it.get("risk", ""), risk_max, "リスク")
+        K.max_chars_warn(it.get("measure", ""), meas_max, "対策")
         level = K.as_text(it.get("level", "") or "").strip()
         if level and level not in ("高", "中", "低", "大", "小", "high", "mid", "medium", "low"):
             K.WARN.add(f"リスクの level「{level}」は 高・中・低 のどれかにしてください")
@@ -1453,7 +1510,7 @@ def status(style, sd):
         cy = y + rh / 2
         for key, cx, w, _, align in cols:
             if key == "name":
-                K.max_chars_warn(it.get("name", ""), 24, "進捗の項目名")
+                K.max_chars_warn(it.get("name", ""), 30, "進捗の項目名")
                 style.text(s, cx, y, w, rh, K.as_text(it.get("name", "")), size, c["heading"],
                            bold=True, anchor="m", fit_min=10, label="進捗の項目名",
                            line_spacing=1.0)
@@ -1495,7 +1552,8 @@ def status(style, sd):
                 else:
                     _blank(style, s, cx, y, w, rh, cap)
             elif key == "note" and it.get("note"):
-                K.max_chars_warn(it["note"], 30, "進捗の備考")
+                # 備考は 12pt で、7 件以上は行が低く 2 行まで
+                K.max_chars_warn(it["note"], 25 if n <= 6 else 18, "進捗の備考")
                 style.text(s, cx, y, w, rh, K.as_text(it["note"]), cap,
                            _ink(c, fill, bg, c["heading"]) if late else c["text_muted"],
                            bold=late, anchor="m", fit_min=9, label="進捗の備考",

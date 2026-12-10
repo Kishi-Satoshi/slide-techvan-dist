@@ -151,6 +151,28 @@ class BaseStyle:
         kw.setdefault("emph_color", self.emph_for(color))
         return K.add_text(slide.shapes, x, y, w, h, text, size, color or self.c["text"], **kw)
 
+    @staticmethod
+    def warn_lines(text, w, size, lines, label, bold=False):
+        """見出しと同じ数え方（K.heading_line_count。行の幅の K.HEAD_FILL 倍で折り返す）で lines 行に入らない文に、
+        「枠に収まりません」の警告を出す。描くときの判定（fit_size。count_lines）でも入らないときは、
+        描くときに同じ警告が出るので、ここでは出さない（同じ文に警告を 2 つ出さない）。"""
+        if K.heading_line_count(text, w, size, bold) > lines >= K.count_lines(K.plain(text), w, size, bold):
+            K.WARN.add(f"文字が多すぎて枠に収まりません（{label}…）。文を短くしてください")
+
+    @classmethod
+    def line_fit_size(cls, text, w, size, low, label, bold=False):
+        """1 行に入れる大きな文（章扉の見出しと副題・表紙の顧客名）の大きさ。見出しと同じ数え方
+        （K.heading_line_count）で 1 行に入る一番大きい大きさにする（0.5pt 刻み。下限は low と K.floor_pt）。
+        描くときの判定（count_lines。幅の K.FIT_FILL 倍）でちょうど 1 行に入る大きさにすると、游ゴシックの無い環境
+        （LibreOffice の画像）では、かなが少し広く、英数字と日本語の間（「01　」の後ろなど）に空きが足されて描かれるので、
+        最後の 1〜2 文字が 2 行目に落ちる。low でも入らないときは low にして「枠に収まりません」と警告する。
+        描くときは、返した大きさを fit_min にも渡す（それより縮めない）。"""
+        low = max(low, K.floor_pt(label))
+        while size > low and K.heading_line_count(text, w, size, bold) > 1:
+            size -= 0.5
+        cls.warn_lines(text, w, size, 1, label, bold)
+        return size
+
     def content_area(self, top):
         m = self.m
         return Area(m["margin_x"], top, K.SLIDE_W - 2 * m["margin_x"], m["content_bottom"] - top)
@@ -170,6 +192,21 @@ class BaseStyle:
             self.callout(slide, Area(area.x, area.bottom - h, area.w, h), sd["callout"])
             area = Area(area.x, area.y, area.w, area.h - h - gap)
         return area
+
+    @staticmethod
+    def short_text(v, label):
+        """1 行の短い文字（表紙の日付・作成者、章扉の英字、カードの label・heading）にそろえる（K.as_text）。
+        リストは「・」でつなぐ（体制のチームの名前と同じ）。辞書と true / false は書き方の誤りなので、警告して表示しない
+        （文字にすると Python の書き方のまま表示される）。同じ枚の同じ警告は 1 つだけ出す（カードの見出しは、
+        大きさを決めるときと描くときに何度も読む）。"""
+        if isinstance(v, (list, tuple)):
+            return "・".join(t for t in (BaseStyle.short_text(x, label) for x in v) if t)
+        if isinstance(v, (dict, bool)):
+            msg = f"{label}の書き方が違います。文字で書いてください（いまの書き方では表示しません）"
+            if K.WARN.where + msg not in K.WARN.items:
+                K.WARN.add(msg)
+            return ""
+        return K.as_text(v)
 
     @staticmethod
     def note_text(v):
@@ -267,9 +304,10 @@ class BaseStyle:
     def kpi_value(self, slide, a, value, unit, size):
         self.number_runs(slide, a, value, unit, size, self.c["number"])
 
-    def kpi_note(self, slide, a, text):
+    def kpi_note(self, slide, a, text, label="数字の補足"):
+        """数字の下の補足。label は警告に出る名前（費用の合計なら「合計の補足」）。"""
         self.text(slide, a.x + 0.2, a.y, a.w - 0.4, a.h, text, 12, self.c["text_muted"],
-                  align="c", anchor="m", fit_min=9, label="数字の補足")
+                  align="c", anchor="m", fit_min=9, label=label)
 
     def row_rule(self, slide, x1, x2, y):
         K.add_line(slide.shapes, x1, y, x2, y, self.c["rule"], 0.75)
@@ -380,27 +418,34 @@ class TechvanStyle(BaseStyle):
         y = 2.15
         if sd.get("badge"):
             badge = K.plain(sd["badge"])
+            K.max_chars_warn(badge, 6, "表紙のラベル（badge）")
             # 短い語は字間を広げて見せる（空白を挟むと読み上げで 1 文字ずつ読まれるので、字間 spc で広げる）
             sp = 9 if len(badge) <= 4 else 4
-            bw = max(2.1, K.text_em(badge, True, sp / 15) * 15 / 72 + 0.7)
+            # 幅は文字に合わせて広げるが、文字の列の幅（w）までにする（長いと表紙のカードやスライドからはみ出すため）。
+            # 入らなければ 12pt まで縮め、それでも入らなければ「枠に収まりません」と出る
+            bw = min(w, max(2.1, K.text_em(badge, True, sp / 15) * 15 / 72 + 0.7))
             b = K.add_box(s.shapes, cx + (w - bw) / 2, y, bw, 0.5, fill=c["primary"], geom="pill")
             self.text(s, 0, 0, 0, 0, badge, 15, c["on_primary"], bold=True, align="c",
-                      anchor="m", shape=b, spacing=sp, margin=0.04)
+                      anchor="m", shape=b, spacing=sp, margin=0.04, fit_min=12, label="表紙のラベル")
         y = 2.85
         title = sd.get("title", self.deck.get("title", ""))
         K.max_chars_warn(title, 26, "表紙のタイトル")
         ph = s.shapes.title
-        lines = 2 if "\n" in title or K.count_lines(K.plain(title), w - 0.2, 34, True) > 1 else 1
-        th = 0.8 if lines == 1 else 1.4
+        lines = 2 if K.heading_line_count(title, w - 0.2, 34, True) > 1 else 1
+        # 枠の高さは、34pt の行の高さ × 行数と上下の余白（0.1）に少し足した高さ（1 行は 0.8）。
+        # 2 行の枠が低いと、34pt の 2 行が入らず、どの長さでも 0.5pt 小さく縮んでしまう
+        th = max(0.8, 0.12 + lines * 34 * K.LINE_HEIGHT / 72)
         K.place(ph, cx, y, w, th)
         K.fill_placeholder(ph, title, 34, c["primary"], bold=True, align="c", anchor="m",
                            font=self.font("ja"), latin=self.font("latin"), fit_min=24,
                            emph_color=c["emph"], label="表紙のタイトル", bands=True)
         y += th + 0.1
         if sd.get("subtitle"):
-            # 副題は本文と同じ 18pt（長ければ 2 行）
-            sub = "― " + sd["subtitle"] + " ―"
-            n = min(2, K.count_lines(K.plain(sub), w, 18))
+            # 副題は本文と同じ 18pt（長ければ 2 行。2 行に入らなければ警告する）
+            K.max_chars_warn(sd["subtitle"], 65, "表紙のサブタイトル")
+            sub = "― " + K.as_text(sd["subtitle"]) + " ―"
+            n = min(2, K.heading_line_count(sub, w, 18))
+            self.warn_lines(sub, w, 18, 2, "サブタイトル")
             sh = n * 18 * K.LINE_HEIGHT / 72 + 0.06
             self.text(s, cx, y, w, sh, sub, 18, c["text"],
                       align="c", anchor="m", fit_min=18, label="サブタイトル", bands=True)
@@ -408,10 +453,15 @@ class TechvanStyle(BaseStyle):
         K.add_line(s.shapes, cx + w / 2 - 1.65, y, cx + w / 2 + 1.65, y, c["line_soft"], 1.0)
         y += 0.2
         if sd.get("client"):
-            self.text(s, cx, y, w, 0.4, sd["client"], 14, c["text"], align="c", anchor="m",
-                      fit_min=11)
+            # 顧客名は 14pt の 1 行（長ければ 12pt まで縮める。行の幅いっぱいにはしない）
+            client = K.as_text(sd["client"])
+            K.max_chars_warn(client, 45, "表紙の顧客名（client）")
+            size = self.line_fit_size(client, w, 14, 12, "表紙の顧客名")
+            self.text(s, cx, y, w, 0.4, client, size, c["text"], align="c", anchor="m",
+                      fit_min=size, label="表紙の顧客名")
             y += 0.65
-        meta = [sd.get("date", self.deck.get("date", "")), sd.get("author", self.deck.get("author", ""))]
+        meta = [self.short_text(sd.get(k, self.deck.get(k, "")), f"表紙の{name}（{k}）")
+                for k, name in (("date", "日付"), ("author", "作成者"))]
         meta_txt = "\n".join(t for t in meta if t)
         if meta_txt:
             self.text(s, cx, y, w, 0.75, meta_txt, 12.5, c["heading"], align="c", anchor="t",
@@ -427,21 +477,34 @@ class TechvanStyle(BaseStyle):
         dark = sd.get("variant") == "dark"
         s = self.new_slide("section_dark" if dark else "section")
         c = self.c
-        self.current_section = {"title": sd.get("title", ""), "en": sd.get("en", ""),
-                                "ja": sd.get("title", "")}
+        en = self.short_text(sd.get("en", ""), "章の英字（en）")
+        self.current_section = {"title": sd.get("title", ""), "en": en, "ja": sd.get("title", "")}
         title = sd.get("title", "")
         if sd.get("number"):
             title = f"{sd['number']}　{title}"
-        K.max_chars_warn(title, 20, "章のタイトル")
+        ill = None if dark else sd.get("illustration")
+        # 目安（slide-types.md の section）: 見出しは番号と空白も数えて 14 文字（挿絵あり 9・紺 20 文字）、
+        # 副題は 30 文字（挿絵あり 20・紺 35 文字）
+        K.max_chars_warn(title, 20 if dark else (9 if ill else 14), "章のタイトル")
+        sub = K.as_text(sd.get("subtitle", ""))
+        if sub:
+            K.max_chars_warn(sub, 35 if dark else (20 if ill else 30), "章のサブタイトル")
+        # 見出しと副題は 1 行。大きさは line_fit_size で選ぶ（1 行に余裕を残して入る一番大きい大きさ）
         ph = s.shapes.title
         if dark:
-            K.fill_placeholder(ph, title, 32, "FFFFFF", bold=True, anchor="m", font=self.font("ja"),
-                               fit_min=20, label="章のタイトル")
-            if sd.get("subtitle"):
-                self.text(s, 1.57, 3.85, 8.6, 0.45, sd["subtitle"], 16, "FFFFFF", fit_min=11)
+            # 枠は、上下の中央はレイアウトのまま、32pt の 1 行が入る高さにする
+            # （レイアウトの枠の高さ 0.71 では 32pt の 1 行が入らず、どの長さでも 31.5pt に縮むため）
+            th = 0.12 + 32 * K.LINE_HEIGHT / 72
+            K.place(ph, y=(ph.top + ph.height / 2) / 914400 - th / 2, h=th)
+            size = self.line_fit_size(title, ph.width / 914400 - 0.2, 32, 20, "章のタイトル", True)
+            K.fill_placeholder(ph, title, size, "FFFFFF", bold=True, anchor="m", font=self.font("ja"),
+                               fit_min=size, label="章のタイトル")
+            if sub:
+                size = self.line_fit_size(sub, 8.6, 16, 12, "章のサブタイトル")
+                self.text(s, 1.57, 3.85, 8.6, 0.45, sub, size, "FFFFFF", fit_min=size,
+                          label="章のサブタイトル")
         else:
             cx, w = 1.2, 7.5
-            ill = sd.get("illustration")
             if ill:
                 # 挿絵があるときは、文字を左に寄せ、右（斜めの飾りの手前）に挿絵を置く
                 cx, w = 0.8, 5.0
@@ -451,13 +514,20 @@ class TechvanStyle(BaseStyle):
                 if K.add_illustration(s.shapes, ill, 5.9, 2.2, 2.7, 3.0, alt) is None:
                     K.WARN.add(f"イラスト「{ill}」はありません。references/slide-types.md の「イラスト」の一覧の名前にしてください")
             K.place(ph, cx, 2.9, w, 0.9)
-            K.fill_placeholder(ph, title, 40, c["primary"], bold=True, align="c", anchor="m",
-                               font=self.font("ja"), fit_min=24, label="章のタイトル")
-            if sd.get("subtitle"):
-                self.text(s, cx, 3.85, w, 0.45, sd["subtitle"], 16, c["text"], align="c",
-                          anchor="m", fit_min=11, label="章のサブタイトル")
-            if sd.get("en"):
-                self.text(s, cx, 4.4, w, 0.4, "-  " + sd["en"] + "  -", 13,
+            size = self.line_fit_size(title, w - 0.2, 40, 24, "章のタイトル", True)
+            K.fill_placeholder(ph, title, size, c["primary"], bold=True, align="c", anchor="m",
+                               font=self.font("ja"), fit_min=size, label="章のタイトル")
+            if sub:
+                size = self.line_fit_size(sub, w, 16, 12, "章のサブタイトル")
+                self.text(s, cx, 3.85, w, 0.45, sub, size, c["text"], align="c",
+                          anchor="m", fit_min=size, label="章のサブタイトル")
+            if en:
+                en_txt = "-  " + en + "  -"
+                # 英字は英語の短い語（slide-types.md）。枠は 1 行の高さなので、2 行になる長さは警告する
+                # （名前（label）を付けない枠なので、add_text の「はみ出す可能性」の判定が働かない。同じ判定をここでする）
+                if K.text_height(en_txt, w, 13, spacing_em=6 / 13) > 0.4 + 0.02:
+                    K.WARN.add("章の英字（en）が長く、1 行に入りません。英語の短い語にしてください")
+                self.text(s, cx, 4.4, w, 0.4, en_txt, 13,
                           c["text_muted"], align="c", anchor="m", latin=self.font("eyebrow_latin"),
                           spacing=6)
         self.cleanup(s)
@@ -520,7 +590,7 @@ class TechvanStyle(BaseStyle):
             # （スライド上の枠だけを狭める。レイアウトは変えない）
             tw = right - tx
         # 見出しの枠は 1 行か 2 行かで高さを変える（ラベルが無いページも 2 行に伸ばす）
-        lines = 2 if K.count_lines(K.plain(title), tw - 2 * lins, size, True) > 1 else 1
+        lines = 2 if K.heading_line_count(title, tw - 2 * lins, size, True) > 1 else 1
         th = 0.1 + lines * size * K.LINE_HEIGHT / 72
         K.place(ph, tx, ty, tw, th)
         K.fill_placeholder(ph, title, size, c["heading"], bold=True,
@@ -529,11 +599,13 @@ class TechvanStyle(BaseStyle):
         y = ty + th + 0.02
         top = max(1.42, y + 0.12)
         if sd.get("lead"):
-            # リード文は本文と同じ 18pt（1 行に約 45 文字。長ければ 2 行にして、本体を下げる）
+            # リード文は本文と同じ 18pt（1 行に約 45 文字。長ければ 2 行にして、本体を下げる）。
+            # 枠は 2 行まで。2 行に入らなければ「枠に収まりません」と出す（3 行目が本体に重なるため。縮めない）
             K.max_chars_warn(sd["lead"], 60, "リード文")
             lw = K.SLIDE_W - x - lx
             lead_pt = 18
-            n = min(2, K.count_lines(K.plain(sd["lead"]), lw, lead_pt))
+            n = min(2, K.heading_line_count(sd["lead"], lw, lead_pt))
+            self.warn_lines(sd["lead"], lw, lead_pt, 2, "リード文")
             lh = n * lead_pt * K.LINE_HEIGHT / 72 + 0.04
             self.text(s, lx, y, lw, lh, sd["lead"], lead_pt, c["text"], anchor="t",
                       fit_min=lead_pt, label="リード文", bands=True)
@@ -572,32 +644,104 @@ class TechvanStyle(BaseStyle):
     # カードの左右の内側の余白。カードの高さの見積もり（renderers.card_needed_height）も同じ値を使う
     CARD_PAD = 0.24
 
-    def card_header_h(self, item, w, large=False):
-        return 0.34 + self.MARKER["xl"][0] if large else 0.8
+    def _card_title_w(self, w, large=False):
+        """カードの見出しの文字の幅（番号の丸の右から、カードの右の余白まで。card と同じ寸法）。"""
+        return w - self.CARD_PAD - self.MARKER["xl" if large else "m"][0] - 0.14 - 0.18
+
+    def _card_title_lines(self, size, large=False):
+        """カードの見出しを折り返してよい行数。普通の丸は 2 行まで（帯を 2 行ぶんに広げる）。
+        大きいアイコンは、帯（丸の高さ）に入る行数まで（2〜3 行。帯は広げない）。"""
+        if not large:
+            return 2
+        return max(2, int(self.MARKER["xl"][0] / (size * K.LINE_HEIGHT * 0.95 / 72)))
+
+    def card_title_size(self, items, w, large=False):
+        """横に並ぶカード（幅 w）の見出しの大きさ。行の中で同じ大きさにそろえる（1 枚ずつ縮めると、見出しの長さで
+        大きさがばらつく）。どの見出しも 1 行に入る大きさが本文の大きさ（18pt）以上ならその大きさで 1 行に、
+        そうでなければ 2 行までに入る一番大きい大きさにする（帯を 2 行ぶんに広げる）。
+        大きいアイコンは、帯に入る行数（_card_title_lines）までに入る一番大きい大きさにする。
+        行数は見出しと同じ数え方（_card_title_count。行の幅の K.HEAD_FILL 倍）で数え、行の幅いっぱいの大きさは選ばない
+        （ちょうど入る大きさにすると、游ゴシックの無い環境（LibreOffice の画像）では、かなが少し広く描かれて
+        最後の文字が次の行に落ち、帯の外（本文の上）に出る）。
+        下限より小さくはしない（入らなければ描くときに警告が出る）。"""
+        base = self.size("card_title", 14)
+        tw = self._card_title_w(w, large)
+        titles = [self.card_title(it) for it in items]
+
+        def largest(lines, low):
+            size = base
+            while size > low and any(self._card_title_count(t, tw, size) > lines(size) for t in titles):
+                size -= 0.5
+            return size
+
+        low = K.floor_pt("カードの見出し")
+        if large:
+            return max(largest(lambda v: self._card_title_lines(v, True), low), low)
+        one = largest(lambda v: 1, K.BODY_PT)
+        if all(self._card_title_count(t, tw, one) <= 1 for t in titles):
+            return one
+        return max(largest(lambda v: 2, low), low)
 
     @staticmethod
-    def _card_title(item):
-        """番号の丸と同じ番号を見出しで繰り返さない（「理由1」などの番号付きラベルは省く）。"""
-        label = item.get("label", "")
-        heading = item.get("heading", "")
+    def _card_title_count(title, w, size):
+        """カードの見出しの行数の見積もり。見出しと同じ数え方（K.heading_line_count。行の幅の K.HEAD_FILL 倍）と、
+        小さい「っ」「ゃ」などを行頭に置かずに前の文字と一緒に次の行へ送る数え方（LibreOffice の禁則。
+        K.SMALL_KANA）の多い方。帯は見出しの行数ちょうどの高さなので、1 文字でも次の行に送られると帯の外に出る。
+        どちらも描くときの判定（count_lines）以上の行数になるので、ここで入ると数えた見出しは、描くときにも入ると判定される。"""
+        return max(K.heading_line_count(title, w, size, True),
+                   K.count_lines(K.plain(title), w, size, True, no_head=K.NO_LINE_HEAD | K.SMALL_KANA))
+
+    def card_header_h(self, item, w, large=False, size=None):
+        """カードの上端から本文までの高さの見積もり。見出しが 2 行になるときは、その分だけ高くする。
+        size は見出しの大きさ（省略するとこのカードだけで決める。横に並ぶカードは card_title_size でそろえた大きさ）。"""
+        d = self.MARKER["xl" if large else "m"][0]
+        if size is None:
+            size = self.card_title_size([item], w, large)
+        lines = min(self._card_title_lines(size, large),
+                    self._card_title_count(self.card_title(item), self._card_title_w(w, large), size))
+        # 帯（丸の高さ）に入るなら広げない。入らない分だけ広げる
+        # （0.02 は計算の誤差の余裕。帯がちょうど文字の高さだと、描くときの判定で入らないことがある）
+        need = lines * size * K.LINE_HEIGHT * 0.95 / 72
+        extra = need + 0.02 - d if need > d else 0.0
+        return (0.34 + d if large else 0.8) + extra
+
+    @staticmethod
+    def card_title(item):
+        """カードの見出しの帯に書く文字。label は見出しの前に全角の空白で続けて同じ帯に書く
+        （型の文字数の目安も、この長さで数える）。番号の丸と同じ番号を見出しで繰り返さない
+        （「理由1」などの数字で終わるラベルは省く）。"""
+        label = BaseStyle.short_text(item.get("label", ""), "カードのラベル（label）")
+        heading = BaseStyle.short_text(item.get("heading", ""), "カードの見出し（heading）")
         if label and not label[-1].isdigit():
             return f"{label}　{heading}"
         return heading
 
-    def card(self, slide, a, item, idx, highlight=False, large=False):
-        """カード 1 枚。large=True はアイコンを大きく置く（icon_size: "large"）。"""
+    def card(self, slide, a, item, idx, highlight=False, large=False, title_size=None,
+             header_h=None):
+        """カード 1 枚。large=True はアイコンを大きく置く（icon_size: "large"）。
+
+        横に並ぶカードは、見出しの大きさ（title_size。card_title_size でそろえる）と、上端から本文までの高さ
+        （header_h。省略すると card_header_h）を同じ値にして呼ぶ。見出しは 2 行まで帯を広げて入れる
+        （大きいアイコンは帯を広げず、帯に入る行数まで）。"""
         c = self.c
         self.plain_card(slide, a, highlight=highlight)
         pad = self.CARD_PAD
+        key = "xl" if large else "m"
+        d = self.MARKER[key][0]
+        size = title_size or self.card_title_size([item], a.w, large)
+        if header_h is None:
+            header_h = self.card_header_h(item, a.w, large)
+        # 見出しの帯の高さ（番号の丸の高さ＋見出しが 2 行になる分）。丸は帯の上下中央に置く
+        band = d + max(0.0, header_h - (0.34 + d if large else 0.8))
         y = a.y + 0.2
-        d = self.marker(slide, a.x + pad, y, item.get("mark", idx + 1), "xl" if large else "m",
-                        icon=item.get("icon"))
+        self.marker(slide, a.x + pad, y + (band - d) / 2, item.get("mark", idx + 1), key,
+                    icon=item.get("icon"))
         hx = a.x + pad + d + 0.14
         hw = a.right - hx - 0.18
-        self.text(slide, hx, y, hw, d, self._card_title(item), self.size("card_title", 14),
-                  c["heading"], bold=True, anchor="m", fit_min=10.5, label="カードの見出し",
+        self.text(slide, hx, y, hw, band, self.card_title(item), size,
+                  c["heading"], bold=True, anchor="m", fit_min=size, label="カードの見出し",
                   line_spacing=0.95)
-        y = a.y + (0.2 + d + 0.18 if large else 0.84)
+        y = a.y + (0.2 + d + 0.18 if large else 0.84) + (band - d)
         return Area(a.x + pad, y, a.w - 2 * pad, a.bottom - y - 0.18)
 
     def plain_card(self, slide, a, idx=None, highlight=False):
@@ -616,14 +760,20 @@ class TechvanStyle(BaseStyle):
                   fit_min=max(10, size - 3), label="小見出し")
         return h
 
-    def kpi_tile(self, slide, a, item, idx):
+    # 数字のタイルの項目名の帯（kpi_tile）の角の丸み（インチ）。帯の中の文字の枠はその分だけ左右に狭い
+    # （K.round_inset）。帯に入るかを先に見積もる型（体制のチーム名）も、この値で幅を求める
+    KPI_BAND_RADIUS = 0.06
+
+    def kpi_tile(self, slide, a, item, idx, label="数字の項目名", band_h=0.44):
+        """数字のタイル（上に項目名の帯）。label は帯の文字の名前（警告に出る。体制ならチーム名、費用なら合計の名前）。
+        band_h は帯の高さ（項目名が 2 行になるときに広げる）。"""
         c = self.c
         self.white_card(slide, a.x, a.y, a.w, a.h)
-        hh = 0.44
+        hh = band_h
         band = K.add_box(slide.shapes, a.x, a.y, a.w, hh, fill=c["primary"], geom="round_top",
-                         radius=0.06)
+                         radius=self.KPI_BAND_RADIUS)
         self.text(slide, 0, 0, 0, 0, item.get("label", ""), 12, "FFFFFF", bold=True, align="c",
-                  anchor="m", shape=band, fit_min=9, label="数字の項目名")
+                  anchor="m", shape=band, fit_min=9, label=label)
         return Area(a.x, a.y + hh, a.w, a.h - hh)
 
     def kpi_value(self, slide, a, value, unit, size):

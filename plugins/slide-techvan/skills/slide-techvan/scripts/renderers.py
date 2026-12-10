@@ -74,6 +74,10 @@ def closing(style, sd):
 
 # ====================================================================== 箇条書き
 
+# 要点の補足（detail）の目安の文字数。項目の数（1〜6 個）ごと。"m" は番号の丸、"xl" は大きいアイコン（4 個まで）
+BULLET_DETAIL_CHARS = {"m": (120, 120, 120, 80, 40, 40), "xl": (75, 75, 75, 35)}
+
+
 @register("bullets")
 def bullets(style, sd):
     """要点＋根拠。items: [{text, detail}] または文字列のリスト（1〜6個）。"""
@@ -86,6 +90,10 @@ def bullets(style, sd):
     n = len(items)
     has_detail = any(it.get("detail") for it in items)
     mk = "xl" if icon_large(sd, items) else "m"
+    # 補足の目安（文字数）は、lead・callout・note を付けないときに入る数の 9 割（slide-types.md の bullets）。
+    # 付けるときに入らなければ「箇条書きが枠に収まりません」が出る
+    det_limits = BULLET_DETAIL_CHARS[mk]
+    det_limit = det_limits[min(n, len(det_limits)) - 1]
     d = style.MARKER[mk][0]
     tx = a.x + d + 0.25
     tw = a.w - d - 0.25
@@ -94,12 +102,13 @@ def bullets(style, sd):
     # 各項目の高さを見積もり、項目の間隔（ピッチ）をそろえる
     blocks = []
     for it in items:
-        K.max_chars_warn(it.get("text", ""), 40, "箇条書きの要点")
+        # 大きいアイコンは要点の幅が狭く、20pt の 1 行は 40 文字ちょうどで余裕が無い（LibreOffice では 2 行に折れる）
+        K.max_chars_warn(it.get("text", ""), 35 if mk == "xl" else 40, "箇条書きの要点")
         hh = max(0.42 if mk == "m" else d,
                  K.text_height(K.plain(it.get("text", "")), tw, head_size, True) + 0.06)
         dh = 0.0
         if it.get("detail"):
-            K.max_chars_warn(it["detail"], 90 if n <= 3 else (75 if n <= 5 else 35), "要点の補足")
+            K.max_chars_warn(it["detail"], det_limit, "要点の補足")
             dh = K.text_height(K.plain(it["detail"]), tw, det_size, line_spacing=1.05) + 0.06
         blocks.append((hh, dh))
     need = max(h + dd for h, dd in blocks)
@@ -152,20 +161,32 @@ def kpi(style, sd):
         tile_w = min(a.w, 6.0)
     x0 = a.x + (a.w - (tile_w * n + gap * (n - 1))) / 2
     y0 = a.y
+    # 補足の高さは、描く大きさ（kpi_note は 12pt。補足の下限）で入る行数から決める（3 行まで）。
+    # 小さい文字を前提にした高さのままだと、タイルに空きがあってもはみ出す。数字の位置がそろうよう、どのタイルも同じ高さ
+    note_pt = K.floor_pt("数字の補足")
+    note_hs = [K.text_height(K.plain(it["note"]), tile_w - 0.4, note_pt) + 0.06
+               for it in items if it.get("note")]
+    note_box = max([0.5] + [min(h, 3 * note_pt * K.LINE_HEIGHT / 72 + 0.06) for h in note_hs])
+    # 目安の文字数（slide-types.md の kpi）。項目名は 4 枚で 12pt の 1 行（17 文字）に入る数の 9 割。
+    # 補足は 12pt で 3 行（1〜2 枚 99・3 枚 60・4 枚 42 文字）に入る数の 9 割（lead・callout・note には関係しない）
+    note_limit = {1: 85, 2: 85, 3: 50}.get(n, 35)
     for i, it in enumerate(items):
-        K.max_chars_warn(it.get("label", ""), 12, "数字の項目名")
+        K.max_chars_warn(it.get("label", ""), 15, "数字の項目名")
         x = x0 + i * (tile_w + gap)
         inner = style.kpi_tile(s, Area(x, y0, tile_w, tile_h), it, i)
         note = it.get("note", "")
-        note_h = 0.5 if note else 0
+        note_h = note_box if note else 0
         num_h = inner.h - note_h - 0.2
         style.kpi_value(s, Area(inner.x + 0.15, inner.y + 0.05, inner.w - 0.3, num_h),
                         it.get("value", ""), it.get("unit", ""),
                         style.size("kpi_number", [80, 72, 62, 52])[min(n, 4) - 1])
         if note:
-            K.max_chars_warn(note, 40, "数字の補足")
+            K.max_chars_warn(note, note_limit, "数字の補足")
             style.kpi_note(s, Area(inner.x, inner.bottom - note_h - 0.12, inner.w, note_h), note)
     if points:
+        # 補足の箇条書きは 18pt で 1 行に約 47 文字。3 個までは 2 行まで、4 個以上は 1 行ずつの目安
+        for p in points:
+            K.max_chars_warn(p, 80 if len(points) <= 3 else 40, "補足の箇条書き")
         py = y0 + tile_h + 0.3
         ph = a.bottom - py
         style.text(s, a.x + 0.1, py, a.w - 0.2, ph, [K.plain(p) if False else p for p in points],
@@ -231,18 +252,30 @@ def icon_large(sd, items):
     return True
 
 
-def card_needed_height(style, it, w, size=13, large=False):
-    """カード1枚に必要な高さの見積もり。"""
+def card_points_size(size):
+    """カードの箇条書きの大きさ（本文より 0.5pt 小さく。ただし箇条書きの下限より小さくしない）。"""
+    return max(size - 0.5, K.floor_pt("カードの箇条書き"))
+
+
+def card_needed_height(style, it, w, size=13, large=False, header_h=None):
+    """カード1枚に必要な高さの見積もり。header_h は上端から本文までの高さ（省略すると style.card_header_h）。"""
     # 内側の幅は、実際のカード（style.card）と同じ余白から計算する（食い違うと、折り返しの境目で 1 行ずれる）
     inner_w = w - 2 * style.CARD_PAD
-    h = style.card_header_h(it, w, large)
+    h = style.card_header_h(it, w, large) if header_h is None else header_h
     body = K.plain(it.get("body", ""))
     points = it.get("points") or []
     if body:
         h += K.text_height(body, inner_w, size, line_spacing=1.08) + 0.1
     if points:
-        h += K.text_height("\n".join(K.plain(p) for p in points), inner_w - 0.22, size - 0.5) + 0.1
+        # 箇条書きの段落の間（para_space=2pt）も数える（描くときの「収まりません」の判定と同じ）
+        h += K.text_height("\n".join(K.plain(p) for p in points), inner_w - 0.22,
+                           card_points_size(size)) + 2 * (len(points) - 1) / 72 + 0.1
     return h + 0.3
+
+
+# カードの本文の目安の文字数（枚数ごと。ここに無い 5〜6 枚は 35 文字）。大きいアイコンは見出しの帯が高い分だけ少ない
+CARD_BODY = {1: 205, 2: 205, 3: 125, 4: 55}
+CARD_BODY_LARGE = {1: 185, 2: 185, 3: 115, 4: 55}
 
 
 @register("cards")
@@ -257,15 +290,29 @@ def cards(style, sd):
     large = icon_large(sd, items)
     rows = grid_rows(len(items))
     widths = []
+    heads = []
     for cols in rows:
-        widths += [(a.w - 0.28 * (cols - 1)) / cols] * cols
-    # 余裕があれば本文を大きく（16pt）、なければ 13pt
+        w = (a.w - 0.28 * (cols - 1)) / cols
+        widths += [w] * cols
+        # 横に並ぶカード（同じ行）の見出しは、同じ大きさにそろえ、帯の高さも一番高いものにそろえる
+        row = items[len(heads):len(heads) + cols]
+        tsize = style.card_title_size(row, w, large)
+        hh = max(style.card_header_h(it, w, large, tsize) for it in row)
+        heads += [(tsize, hh)] * len(row)
+    # 余裕があれば本文を大きく（3 枚までは card_body_large）、入らなければ本文の下限（18pt）で見積もり直す。
+    # 下限より小さくは見積もらない（描くときに下限へ引き上げられて、はみ出すため）。
+    # それでも入らなければカードは枠いっぱいの高さになり、描くときに「収まりません」の警告が出る
+    low = K.floor_pt("カードの本文")
     full_h = (a.h - 0.28 * (len(rows) - 1)) / len(rows)
     size = style.size("card_body_large", 16) if len(items) <= 3 else style.size("card_body", 14)
-    needed = [card_needed_height(style, it, w, size, large) for it, w in zip(items, widths)]
-    if max(needed) > full_h:
-        size = 13
-        needed = [card_needed_height(style, it, w, size, large) for it, w in zip(items, widths)]
+    size = max(size, low)
+    needed = [card_needed_height(style, it, w, size, large, hh)
+              for it, w, (_, hh) in zip(items, widths, heads)]
+    if max(needed) > full_h and size > low:
+        size = low
+        needed = [card_needed_height(style, it, w, size, large, hh)
+                  for it, w, (_, hh) in zip(items, widths, heads)]
+    psize = card_points_size(size)
     # カードは中身に合わせた高さ（少し余白を足す）。低すぎると貧弱なので 1.6 インチ以上
     boxes = card_grid(len(items), a, needed=[n + 0.25 for n in needed],
                       min_h=min(full_h, 1.6))
@@ -275,26 +322,38 @@ def cards(style, sd):
         highlight = []
     if isinstance(highlight, int):
         highlight = [highlight]
-    for i, (it, box) in enumerate(zip(items, boxes)):
-        K.max_chars_warn(it.get("heading", ""), 24, "カードの見出し")
-        inner = style.card(s, box, it, i, highlight=i in highlight, large=large)
+    for i, (it, box, (tsize, hh)) in enumerate(zip(items, boxes, heads)):
+        # 見出しの目安は、見出しの前に同じ帯に書く label も数える（style.card_title。数字で終わる label は書かない）
+        title = style.card_title(it)
+        K.max_chars_warn(title, 24, "カードの見出し" if title == it.get("heading", "") else
+                         "カードの見出し（label を含む）")
+        inner = style.card(s, box, it, i, highlight=i in highlight, large=large, title_size=tsize,
+                           header_h=hh)
         body = it.get("body", "")
         points = it.get("points") or []
         if body:
-            K.max_chars_warn(body, {1: 110, 2: 110, 3: 100, 4: 55}.get(len(items), 30), "カードの本文")
+            # 目安は、見出しが 2 行・lead・callout・note なしのときに入る数の 9 割（slide-types.md の cards）
+            K.max_chars_warn(body, (CARD_BODY_LARGE if large else CARD_BODY).get(len(items), 35),
+                             "カードの本文")
         if body and points:
-            body_h = min(inner.h * 0.6, K.text_height(K.plain(body), inner.w, size, line_spacing=1.08) + 0.12)
+            # 本文の箱は、箇条書きに要る高さ（描く大きさ psize で）を残した残りまで使う（内側の 6 割で切ると、
+            # 箇条書きの下に空きがあっても本文が入らない）。両方は入らないときだけ、本文に 6 割を残す。
+            # カードが見積もり（card_needed_height）どおりの高さなら、本文も箇条書きも見積もりの高さが取れる
+            body_need = K.text_height(K.plain(body), inner.w, size, line_spacing=1.08)
+            pts_h = (K.text_height("\n".join(K.plain(p) for p in points), inner.w - 0.22, psize)
+                     + 2 * (len(points) - 1) / 72 + 0.02)
+            body_h = min(body_need + 0.12, max(inner.h - pts_h - 0.06, min(inner.h * 0.6, body_need)))
             style.text(s, inner.x, inner.y, inner.w, body_h, body, size, c["text"],
                        anchor="t", fit_min=9.5, label="カードの本文", line_spacing=1.08)
             py = inner.y + body_h + 0.06
-            style.text(s, inner.x, py, inner.w, inner.bottom - py, points, size - 0.5, c["text"],
+            style.text(s, inner.x, py, inner.w, inner.bottom - py, points, psize, c["text"],
                        anchor="t", fit_min=9, label="カードの箇条書き", bullet="・",
                        bullet_color=c["primary"], para_space=2)
         elif body:
             style.text(s, inner.x, inner.y, inner.w, inner.h, body, size, c["text"],
                        anchor="t", fit_min=9.5, label="カードの本文", line_spacing=1.08)
         elif points:
-            style.text(s, inner.x, inner.y, inner.w, inner.h, points, size - 0.5, c["text"],
+            style.text(s, inner.x, inner.y, inner.w, inner.h, points, psize, c["text"],
                        anchor="t", fit_min=9, label="カードの箇条書き", bullet="・",
                        bullet_color=c["primary"], para_space=2)
 
@@ -360,13 +419,14 @@ def figure(style, sd):
         K.WARN.add("figure には image（画像のファイル）か illustration（イラストの名前）が必要です")
     gap = style.gutter()
     cap_size = style.size("caption", 14)
-    cap_h = (K.text_height(caption, a.w * 0.6 if points else a.w, cap_size) + 0.1) if caption else 0
     if points:
         iw = (a.w - gap) * 0.6
         px = a.x + iw + gap
         pw = a.right - px
     else:
         iw = a.w
+    # 説明の高さは、描く幅（画像の幅 iw）で見積もる（a.w * 0.6 で数えると、1 行の境目の長さで「収まりません」が出る）
+    cap_h = (K.text_height(caption, iw, cap_size) + 0.1) if caption else 0
     ih = a.h - (cap_h + 0.08 if caption else 0)
     pic = None
     if data is not None:
@@ -384,8 +444,9 @@ def figure(style, sd):
                    align="l" if points else "c", anchor="t", fit_min=12, label="図の説明")
     if points:
         size = style.size("list_detail", 18)
+        # 目安は、lead・callout・note なしで入る数の 9 割（2 個 126・3 個 90・4 個 54 文字。slide-types.md の figure）
         for p in points:
-            K.max_chars_warn(p, 50, "図の要点")
+            K.max_chars_warn(p, {1: 110, 2: 110, 3: 80}.get(len(points), 45), "図の要点")
         style.text(s, px, a.y, pw, a.h, points, size, c["text"], anchor="t", fit_min=18,
                    label="図の要点", bullet="・", bullet_color=c["primary"], para_space=6)
 
